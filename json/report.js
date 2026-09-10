@@ -163,7 +163,9 @@ ns.buildFileReportModel = function (file, elements, options = {}) {
       title: ns.composeElementTitle(element, file),
       kind,
       result: entry.result,
-      footer: typeof element?.footer === 'string' ? element.footer : ''
+      footer: typeof element?.footer === 'string' ? element.footer : '',
+      // The layout the Element was saved with, read from the payload the analysis wrote.
+      widthMode: entry.result?.chart_options?.width_mode === 'full' ? 'full' : 'auto'
     };
   });
   return { lang, name: String(file?.name ?? '').trim(), blocks };
@@ -188,10 +190,136 @@ function elementBlock(block, lang) {
   return `<section class="statz-report-block">${parts.join('')}</section>`;
 }
 
+/**
+ * How wide a chart is actually printed, in CSS pixels on A4.
+ *
+ * The page is 210mm wide with 15mm side margins, which is 180mm of content — about 680px at the
+ * 96dpi CSS reference. The chart grid then gives each cell half of that minus its gap and padding
+ * in `auto` mode, or nearly all of it in `full`. These are the numbers the image has to be drawn
+ * at; drawing bigger and letting the page shrink it is what makes the labels unreadable.
+ */
+/**
+ * How the running text of a report is set, published so Word and the print stylesheet apply the
+ * same decisions rather than each inventing its own.
+ *
+ * Only the element's PARAGRAPH is justified and indented: that is the body of the report, and the
+ * indent is what marks one paragraph off from the next without a blank line. The caption, the
+ * title and the footer are labels, not prose — left aligned, no indent — so that an indent always
+ * means "a paragraph starts here".
+ *
+ * `firstLineIndentPx` is half an inch (1.27 cm), which lands on a round 720 twips in Word and is
+ * within a hair of the 1.25 cm most Brazilian report templates use.
+ */
+ns.REPORT_TEXT_STYLE = Object.freeze({
+  lineHeight: 1.5,
+  firstLineIndentPx: 48
+});
+
+/**
+ * How a report table looks, in CSS pixels, published so the DOCX writer converts these numbers
+ * rather than choosing its own. Word had no cell padding at all and its own default borders, so a
+ * table that read as the same object on screen and on paper became a third thing in the export.
+ *
+ * The border is given as a flat hex because Word has no alpha: CBCCCE is rgba(48,50,61,.25)
+ * composited on the white the report already paints, so the PDF is unchanged by stating it this
+ * way and the two destinations can share one value.
+ */
+/**
+ * The report typeface, published as one name so the CSS stack and the DOCX declaration cannot
+ * drift. The Element and every axis label Plotly draws are Arial; the report was Georgia, which
+ * made the running text the only serif thing a reader met. Arial is also the safe travelling
+ * choice: present on Windows and macOS, substituted silently by Word Online, and metric-compatible
+ * with Liberation Sans on Linux.
+ */
+ns.REPORT_FONT_NAME = 'Arial';
+ns.REPORT_FONT_STACK = `${ns.REPORT_FONT_NAME}, Helvetica, sans-serif`;
+
+ns.REPORT_TABLE_STYLE = Object.freeze({
+  fontSizePx: 12,
+  cellPaddingYPx: 5,
+  cellPaddingXPx: 7,
+  borderWidthPx: 1,
+  borderColor: 'CBCCCE',
+  headerFill: 'F5F5F5'
+});
+
+const PRINT_CONTENT_WIDTH_PX = 680;
+const CHART_GRID_GAP_PX = 16;
+const CHART_CELL_PADDING_PX = 12;
+/**
+ * How tall a chart is drawn, from how wide it is: it is NOT drawn from the width at all.
+ *
+ * The Element on screen is the reference, and there a chart is a fixed 400px tall at every width
+ * (`.statz-chart` in the chart exporter). Two figures sharing a row are therefore narrower than a
+ * full-width one but just as tall — visibly more upright, which is what the eye reads as the same
+ * figure at half the width. Deriving the height from the width instead, by any ratio, flattens
+ * exactly those two: a fixed 3:2 gave a 308px figure 205px, and even an axis allowance plus a
+ * scaled plotting area gave it 279px against the 400px it has on screen.
+ *
+ * Plotly is why a constant works: its axis titles, tick labels and margins are ABSOLUTE sizes, so
+ * they cost the same pixels on any canvas. Holding the height fixed hands the extra width to the
+ * plotting area alone, which is the whole difference between the two width modes.
+ */
+
+/**
+ * @param {number} _width - accepted so callers read as a rule, and so a width-dependent one could
+ *   be reinstated here without touching either exporter.
+ * @returns {number}
+ */
+ns.chartHeightFor = function (_width) {
+  return exporters.CHART_CELL_HEIGHT_PX;
+};
+
+/**
+ * The display width of every chart placeholder in `html`, in the order they appear.
+ *
+ * This mirrors the grid's own CSS, because the image has to be DRAWN at the size that CSS will
+ * display it at. Three cases, and the third is the one that bites: a grid with an odd number of
+ * cells centres its last one across both columns, capped at `min(75%, 760px)`. Drawn at the
+ * two-column width and displayed at that cap, the last chart of three — or the only chart of one —
+ * came out magnified by half, its labels larger than the report's own titles.
+ *
+ * @param {string} html
+ * @param {any} options
+ * @returns {number[]}
+ */
+function chartDisplayWidths(html, options) {
+  const explicit = Number(options?.width);
+  const inner = (box) => Math.round(box) - (2 * CHART_CELL_PADDING_PX);
+  const twoColumn = inner((PRINT_CONTENT_WIDTH_PX - CHART_GRID_GAP_PX) / 2);
+  const fullWidth = inner(PRINT_CONTENT_WIDTH_PX);
+  const orphan = inner(Math.min(
+    (exporters.CHART_GRID_ORPHAN_MAX_PERCENT / 100) * PRINT_CONTENT_WIDTH_PX,
+    exporters.CHART_GRID_ORPHAN_MAX_PX
+  ));
+
+  // Where every grid and every cell starts, so a placeholder can be located in both.
+  const gridStarts = [...html.matchAll(/class="statz-chart-grid[^"]*"/g)]
+    .map((m) => ({ at: m.index ?? 0, full: m[0].includes('statz-chart-grid--full') }));
+  const cellStarts = [...html.matchAll(/class="statz-chart-cell[^"]*"/g)].map((m) => m.index ?? 0);
+
+  return [...html.matchAll(SPEC_ATTR)].map((match) => {
+    if (Number.isFinite(explicit)) return explicit;
+    const at = match.index ?? 0;
+    let grid = null;
+    for (const candidate of gridStarts) { if (candidate.at < at) grid = candidate; else break; }
+    if (!grid) return twoColumn;
+    if (grid.full) return fullWidth;
+
+    const nextGrid = gridStarts.find((candidate) => candidate.at > grid.at);
+    const limit = nextGrid ? nextGrid.at : html.length;
+    // Every cell of this grid, warnings included: the `:nth-child` rule counts them too.
+    const cells = cellStarts.filter((cell) => cell > grid.at && cell < limit);
+    const mine = cells.filter((cell) => cell < at).length - 1;
+    const isTrailingOdd = cells.length % 2 === 1 && mine === cells.length - 1;
+    return isTrailingOdd ? orphan : twoColumn;
+  });
+}
+
 /** Page geometry and the rules that keep a block from being split across sheets. */
 const DOCUMENT_STYLES = `
   @page { size: A4; margin: 18mm 15mm; }
-  body { font-family: Georgia, 'Times New Roman', serif; color: #30323D; margin: 0; }
+  body { font-family: ${ns.REPORT_FONT_STACK}; color: #30323D; margin: 0; }
   .statz-report { max-width: 210mm; margin: 0 auto; padding: 12mm; background: #fff; }
   .statz-report-header { border-bottom: 2px solid rgba(48,50,61,.15); padding-bottom: 12px; margin-bottom: 24px; }
   .statz-report-name { font-size: 20px; font-weight: bold; margin: 0; }
@@ -208,12 +336,12 @@ const DOCUMENT_STYLES = `
   /* A long table splits across sheets and repeats its header, rather than being kept whole. */
   .statz-report-visual thead { display: table-header-group; }
   .statz-report-visual tr { break-inside: avoid; page-break-inside: avoid; }
-  .statz-report-caption { font-size: 11px; font-style: italic; color: rgba(48,50,61,.65); margin: 0 0 4px; }
-  .statz-report-paragraph { font-size: 13px; line-height: 1.5; margin: 0 0 10px; text-align: justify; }
-  .statz-report-title { font-size: 15px; font-weight: bold; margin: 0 0 8px; }
-  .statz-report-visual table { border-collapse: collapse; width: 100%; font-size: 12px; }
-  .statz-report-visual th, .statz-report-visual td { border: 1px solid rgba(48,50,61,.25); padding: 5px 7px; text-align: left; }
-  .statz-report-visual th { background: #f5f5f5; }
+  .statz-report-caption { font-size: 11px; font-style: italic; color: rgba(48,50,61,.65); margin: 0 0 4px; line-height: ${ns.REPORT_TEXT_STYLE.lineHeight}; }
+  .statz-report-paragraph { font-size: 13px; line-height: ${ns.REPORT_TEXT_STYLE.lineHeight}; margin: 0 0 10px; text-align: justify; text-indent: ${ns.REPORT_TEXT_STYLE.firstLineIndentPx}px; }
+  .statz-report-title { font-size: 15px; font-weight: bold; margin: 0 0 8px; line-height: ${ns.REPORT_TEXT_STYLE.lineHeight}; }
+  .statz-report-visual table { border-collapse: collapse; width: 100%; font-size: ${ns.REPORT_TABLE_STYLE.fontSizePx}px; }
+  .statz-report-visual th, .statz-report-visual td { border: ${ns.REPORT_TABLE_STYLE.borderWidthPx}px solid #${ns.REPORT_TABLE_STYLE.borderColor}; padding: ${ns.REPORT_TABLE_STYLE.cellPaddingYPx}px ${ns.REPORT_TABLE_STYLE.cellPaddingXPx}px; text-align: left; }
+  .statz-report-visual th { background: #${ns.REPORT_TABLE_STYLE.headerFill}; }
   .statz-report-pending { font-size: 12px; font-style: italic; color: rgba(48,50,61,.55); }
   .statz-report-empty { font-size: 13px; font-style: italic; color: rgba(48,50,61,.55); }
   .statz-report-image { max-width: 100%; height: auto; }
@@ -227,6 +355,10 @@ const DOCUMENT_STYLES = `
        The values come from the exporter that owns them, so the two cannot drift apart. */
     .statz-report .statz-chart-grid { grid-template-columns: ${exporters.CHART_GRID_COLUMNS}; }
     .statz-report .statz-chart-grid--full { grid-template-columns: 1fr; }
+    /* The live placeholder is a fixed box because Plotly needs one to draw into. A static image
+       needs none: it is drawn at the cell height already, and once the page scales it down to fit
+       a narrower column the box would leave it stranded in the top of an empty rectangle. */
+    .statz-report .statz-chart--static { height: auto; }
     .statz-report .statz-chart-cell:last-child:nth-child(odd) {
       max-width: ${exporters.CHART_GRID_ORPHAN_MAX_WIDTH};
     }
@@ -290,6 +422,37 @@ ns.exportFileAsHTML = function (file, elements, options = {}) {
   return documentShell(name || translate('table.title', lang), html, lang);
 };
 
+/**
+ * Wrap a caller's progress callback so it cannot cost the export.
+ *
+ * Rasterising the charts is the slow part of every export, and it is serial, so without a count the
+ * user watches a spinner that says nothing for what can be tens of seconds. The wrapper exists
+ * because the callback belongs to the UI: one that throws — a stale Bubble binding, a disposed
+ * element — must not lose a document that was otherwise finished.
+ *
+ * Called once with `(0, total)` before any work, so a caller can show the denominator immediately,
+ * and once per chart ATTEMPTED afterwards. Attempted, not succeeded: a figure that fails to draw
+ * still consumed the time, and a counter that stalled on it would look like a freeze.
+ *
+ * @param {((done: number, total: number) => void)|undefined} onProgress
+ * @returns {(done: number, total: number) => void}
+ */
+ns.progressReporter = function (onProgress) {
+  if (typeof onProgress !== 'function') return () => {};
+  let broken = false;
+  return (done, total) => {
+    if (broken) return;
+    try {
+      onProgress(done, total);
+    } catch (err) {
+      broken = true; // Report once, then stop calling it; a callback that throws will throw again.
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('[statz] the export progress callback threw; continuing without it.', err);
+      }
+    }
+  };
+};
+
 const SPEC_ATTR = /<div class="statz-chart" data-spec="([^"]*)"[^>]*>\s*<\/div>/g;
 
 /** Reverse of the attribute escaping done when the placeholder was written. */
@@ -322,22 +485,30 @@ function decodeSpec(attr) {
 ns.exportFileAsStaticHTML = async function (file, elements, options = {}) {
   const { lang, name, html } = buildBody(file, elements, options);
   const render = options?.renderChart || chartSpecToImage;
-  const imageOptions = {
-    width: options?.width ?? 900,
-    height: options?.height ?? 600,
-    // Screen resolution looks serrated on paper; 2x is the smallest step that stops it.
-    scale: options?.scale ?? 2,
-    format: options?.format ?? 'png'
-  };
 
-  const specs = [];
-  html.replace(SPEC_ATTR, (_match, attr) => { specs.push(attr); return _match; });
+  // Each placeholder is rendered at the size it will be DISPLAYED at, and `scale` supplies the
+  // resolution. Rendering large and displaying small is what shrank the text: Plotly's font sizes
+  // are absolute (11px), so a chart drawn for a 900px canvas and printed into a 308px column has
+  // its labels reduced to under 3pt beside 11pt body text. Drawn at 308px, the same 11px label
+  // stays 11px — a little over 8pt on paper, which is the conventional size for a figure.
+  const widths = chartDisplayWidths(html, options);
+  const specs = [...html.matchAll(SPEC_ATTR)].map((match, i) => ({ attr: match[1], width: widths[i] }));
+
+  const progress = ns.progressReporter(options?.onProgress);
+  progress(0, specs.length);
 
   const images = [];
-  for (const attr of specs) {
+  let drawn = 0;
+  for (const spec of specs) {
     let image = null;
     try {
-      image = await render(decodeSpec(attr), imageOptions);
+      image = await render(decodeSpec(spec.attr), {
+        width: spec.width,
+        height: ns.chartHeightFor(spec.width),
+        // Screen resolution looks serrated on paper; 2x is the smallest step that stops it.
+        scale: options?.scale ?? 2,
+        format: options?.format ?? 'png'
+      });
     } catch (err) {
       // One chart that cannot be drawn must not cost the whole report — but it must not vanish in
       // silence either. A blank figure with no console line is undiagnosable from the outside.
@@ -347,6 +518,7 @@ ns.exportFileAsStaticHTML = async function (file, elements, options = {}) {
       }
     }
     images.push(image);
+    progress(++drawn, specs.length);
   }
 
   let cursor = 0;
