@@ -63,6 +63,10 @@ const parseMaxOption = (raw, fallback) => {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 };
 
+// Published for the same reason as `escapeHtml`: the describe payload takes a cap option too, and a
+// second implementation would be a second set of rules about what "0" and "" mean.
+ns.parseMaxOption = parseMaxOption;
+
 /**
  * Flatten a database payload into renderable column entries (base columns + their variants),
  * decoding values and optionally applying replacements + processing.
