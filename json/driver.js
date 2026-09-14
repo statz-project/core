@@ -1657,7 +1657,16 @@ const chartDisplayOptions = (mergedOptions) => (
   mergedOptions?.mode === 'chart'
     ? {
       show_title: mergedOptions.chart_show_title === true,
-      width_mode: mergedOptions.chart_width_mode === 'full' ? 'full' : 'auto'
+      width_mode: mergedOptions.chart_width_mode === 'full' ? 'full' : 'auto',
+      // `percent_by` is a table option that chart mode also honours: it decides which variable
+      // groups the bars, not merely a denominator (see its `chartLabelKey` in options_metadata).
+      // Carried here because it is the one chart control a DESCRIPTION of the figure cannot be
+      // written without — "the distribution of outcome across sexes" and "the distribution of
+      // sexes within each outcome" are different sentences about the same bars, and nothing else
+      // in a chart result distinguishes them. It rides in this bag rather than on each entry
+      // precisely because Result_json is stored as text: one key for the whole element, whether
+      // it holds one sub-chart or thirty. Consumers that do not deal in cross-tabs ignore it.
+      percent_by: ['col', 'row', 'total'].includes(mergedOptions.percent_by) ? mergedOptions.percent_by : 'col'
     }
     : null
 );

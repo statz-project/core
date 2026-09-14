@@ -5,6 +5,7 @@ import optionsMetadata from './json/options_metadata.js';
 import helpTopics from './json/help_topics.js';
 import report from './json/report.js';
 import docxWriter from './json/docx.js';
+import describe from './json/describe.js';
 import snapshots from './json/snapshots.js';
 import i18n from './i18n/index.js';
 
@@ -15,6 +16,7 @@ const ns = {
   ...helpTopics,
   ...report,
   ...docxWriter,
+  ...describe,
   ...snapshots,
   ...i18n
 };

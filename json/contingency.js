@@ -396,8 +396,11 @@ ns.summarize_q_binary_paired = function (responses, labels, formatFn = null, opt
     const zeros = n - ones;
     const pctZero = n > 0 ? (zeros / n) * 100 : 0;
     const pctOne = n > 0 ? (ones / n) * 100 : 0;
-    rowsByLevel[0][col] = `${zeros} (${pctZero.toFixed(1)}%)`;
-    rowsByLevel[1][col] = `${ones} (${pctOne.toFixed(1)}%)`;
+    // `formatNumberLocale`, not `toFixed`: this was the one summarizer printing its percentages
+    // unlocalized, so a pt_br paired table read "32 (32.0%)" one row above a "6,25 ± 2,06" written
+    // by every other summarizer, and beside its own "p = 0,002".
+    rowsByLevel[0][col] = `${zeros} (${formatNumberLocale(pctZero, 1, lang)}%)`;
+    rowsByLevel[1][col] = `${ones} (${formatNumberLocale(pctOne, 1, lang)}%)`;
     rowsByLevel[2][col] = String(n);
   }
   rowsByLevel[0][pValueLabel] = '';

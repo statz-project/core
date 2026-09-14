@@ -2595,6 +2595,48 @@ test("chart_width_mode: normalised and carried on result.chart_options", () => {
   assert.equal(result.chart_options.width_mode, 'full', 'the exporter reads it from here');
 });
 
+test("percent_by rides on result.chart_options — once per element, not once per sub-chart", () => {
+  // Chart mode honours percent_by (it picks which variable groups the bars), but a chart result
+  // records nothing else about it: the grouping survives only as trace names and axis categories,
+  // which are wrapped, localised and interleaved with synthetic traces. So the value is carried
+  // declaratively. The AI description of a figure is the consumer that needs it — "the
+  // distribution of outcome across sexes" and "the distribution of sexes within each outcome"
+  // describe the same bars and differ only by this option.
+  const mk = (values, hash) => {
+    const col = Statz.makeColumn(values, { col_type: 'q', var_label: hash, includeBaseVariant: true });
+    col.col_hash = hash; col.col_label = hash;
+    return col;
+  };
+  const list = Statz.makeColumn(['a;b', 'b;c', 'a;c', 'a;b'], { col_type: 'l', col_sep: ';', var_label: 'items', includeBaseVariant: true });
+  list.col_hash = 'items'; list.col_label = 'items';
+  const sex = mk(['f', 'm', 'f', 'm'], 'sex');
+  const dbs = { dbA: { columns: [list, sex] } };
+  const sig = (h) => JSON.stringify({ database_id: 'dbA', col_hash: h, col_label: h, col_var_index: null });
+
+  const run = (over) => Statz.runAnalysis([sig('items')], [sig('sex')], dbs,
+    Statz.getDefaultAnalysisOptions({ mode: 'chart', ...over })).result;
+
+  // Every accepted value round-trips. Default is 'col', so asserting only 'col' would pass
+  // against a builder that hardcoded the default and never read the option at all.
+  assert.equal(run({}).chart_options.percent_by, 'col', 'default');
+  assert.equal(run({ percent_by: 'row' }).chart_options.percent_by, 'row');
+  assert.equal(run({ percent_by: 'total' }).chart_options.percent_by, 'total');
+
+  // The storage argument, asserted rather than assumed: a list arm fans out to one entry per
+  // item, and the option must NOT be copied onto each of them. Result_json is stored as text.
+  const fanned = run({ percent_by: 'row' });
+  assert.ok(fanned.analysis.length > 1, 'the list arm fanned out');
+  assert.deepEqual(
+    fanned.analysis.filter((e) => 'percent_by' in e), [],
+    'percent_by belongs to the element, not to each sub-chart');
+
+  // Table mode keeps it where it always was — on the table, per entry — and emits no chart bag.
+  const asTable = Statz.runAnalysis([sig('items')], [sig('sex')], dbs,
+    Statz.getDefaultAnalysisOptions({ mode: 'table', percent_by: 'row' })).result;
+  assert.equal(asTable.chart_options, undefined, 'no chart bag on a table result');
+  assert.equal(asTable.analysis[0].table.percent_by, 'row', 'table mode is untouched');
+});
+
 test("bar orientation follows the WRAPPED label width, not the raw one", () => {
   // The two features used to fight: chart_x_label_wrap broke a long level into short lines, and
   // the orientation heuristic still measured the unwrapped string and flipped horizontal anyway —
@@ -3345,12 +3387,14 @@ test("chart_options is a chart-mode payload, and only chart mode carries it", ()
   assert.deepEqual(Object.keys(table), ['analysis', 'test_legend', 'lang', 'alpha']);
   assert.equal(table.alpha, 0.05);
 
-  // Chart mode still carries it, with both flags the exporter reads.
+  // Chart mode still carries it: the two flags the exporter reads, plus `percent_by`, which no
+  // exporter reads — it is there for a consumer describing the figure in prose.
   const chart = run('chart');
   assert.ok(!('alpha' in chart), `chart mode carries ${Object.keys(chart)}`);
-  assert.deepEqual(Object.keys(chart.chart_options).sort(), ['show_title', 'width_mode']);
+  assert.deepEqual(Object.keys(chart.chart_options).sort(), ['percent_by', 'show_title', 'width_mode']);
   assert.equal(chart.chart_options.show_title, false, 'chart_show_title default');
   assert.equal(chart.chart_options.width_mode, 'auto', 'chart_width_mode default');
+  assert.equal(chart.chart_options.percent_by, 'col', 'percent_by default');
 
   // A univariate table result too — the gate is on the mode, not on the analysis shape.
   const univariate = Statz.runAnalysis([sig(x)], [], { dbA: { columns: [x, y] } },

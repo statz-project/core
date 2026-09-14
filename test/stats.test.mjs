@@ -553,6 +553,21 @@ test("summarize_q_binary_paired: McNemar for 2 momentos with significant change"
   assert.ok(result.p_value < 0.05);
 });
 
+test("summarize_q_binary_paired: percentages are localized like every other summarizer", () => {
+  // This one printed its percentages with `toFixed(1)`, so a pt_br paired table read "15 (75.0%)"
+  // one row above a "6,25 ± 2,06" written by the numeric summarizer — and beside its own p-value,
+  // which was already localized. Nothing covered it, which is why the two separators coexisted.
+  const t0 = Array(15).fill('no').concat(Array(5).fill('yes'));
+  const t1 = Array(5).fill('no').concat(Array(15).fill('yes'));
+  const cell = (lang) => {
+    const out = contingency.summarize_q_binary_paired([t0, t1], ['T0', 'T1'], null, { lang });
+    return out.rows[0]['T0'];
+  };
+  assert.equal(cell('pt_br'), '15 (75,0%)');
+  assert.equal(cell('es_es'), '15 (75,0%)');
+  assert.equal(cell('en_us'), '15 (75.0%)', 'the dot is right here, and only here');
+});
+
 test("summarize_q_binary_paired: McNemar with no discordant pairs → p=1", () => {
   const t0 = ['yes','yes','no','no','yes'];
   const t1 = ['yes','yes','no','no','yes'];
@@ -869,8 +884,12 @@ test("chart_options rides on every path runAnalysis can return through", () => {
   };
   for (const [name, [preds, dbs]] of Object.entries(paths)) {
     for (const show of [true, false]) {
-      const { result } = run(preds, dbs, { mode: 'chart', chart_show_title: show });
-      assert.deepEqual(result.chart_options, { show_title: show, width_mode: 'auto' }, `${name}, show=${show}`);
+      // `percent_by` is set to a NON-default value on purpose: the bag is built by one function
+      // called from three return paths, and a path that forgot to read the options at all would
+      // still produce the right answer for every default.
+      const { result } = run(preds, dbs, { mode: 'chart', chart_show_title: show, percent_by: 'row' });
+      assert.deepEqual(result.chart_options,
+        { show_title: show, width_mode: 'auto', percent_by: 'row' }, `${name}, show=${show}`);
     }
     // Table mode still carries no bag: there is no chart for it to describe.
     assert.ok(!('chart_options' in run(preds, dbs, {}).result), `${name}: table mode stays clean`);
