@@ -126,6 +126,26 @@ const hasTestKey = (facts, keys) => facts.some((f) => !!f.test_key && keys.inclu
  * @property {string} hash
  */
 
+/**
+ * The hash a stored text is compared against.
+ *
+ * Taken over the payload MINUS `title` and `footer`. Both are sent — the model needs the context —
+ * but neither can falsify the text: renaming an Element, or editing the free footer beneath it,
+ * changes nothing a paragraph or a title asserts. Hashed, they would raise the stale mark on a
+ * rename, and a warning that cries wolf is a warning people learn to dismiss without reading. That
+ * is the whole cost of getting this wrong: not a bad hash, an ignored one.
+ *
+ * What remains is what the text is answerable to — the language, the shape, the rendered table and
+ * the facts — so the mark appears when, and only when, something the reader could check has moved.
+ *
+ * @param {any} payload  Without its own `hash` key yet.
+ * @returns {string}
+ */
+function describeHash(payload) {
+  const { title, footer, ...answerable } = payload;
+  return fnv1a(canonicalStringify(answerable));
+}
+
 /** Entries that actually carry a table. A warning entry has `table.warning` and nothing else. */
 const describableEntries = (result) => {
   const analysis = Array.isArray(result?.analysis) ? result.analysis : [];
@@ -259,7 +279,7 @@ function chartPayload(result, meta, entries, lang, maxEntries) {
     payload.list_expanded = true;
   }
 
-  payload.hash = fnv1a(canonicalStringify(payload));
+  payload.hash = describeHash(payload);
   return /** @type {DescribePayload} */ (payload);
 }
 
@@ -463,7 +483,7 @@ ns.buildDescribePayload = function (result, meta = {}) {
   // order the fields were built in. This is what tells a stored paragraph it no longer matches its
   // table — `Data_snapshots` cannot, because it hashes the analysis INPUTS and a paragraph depends
   // on the outputs.
-  payload.hash = fnv1a(canonicalStringify(payload));
+  payload.hash = describeHash(payload);
   return /** @type {DescribePayload} */ (payload);
 };
 
@@ -522,7 +542,7 @@ ns.buildTitlePayload = function (result, meta = {}) {
   // The Element's CURRENT title is deliberately not sent. Asked for a suggestion the user can ask
   // for again, a model given the existing title tends to defend it — returning it with a word moved
   // — and the button exists to offer an alternative, not a paraphrase.
-  payload.hash = fnv1a(canonicalStringify(payload));
+  payload.hash = describeHash(payload);
   return /** @type {TitlePayload} */ (payload);
 };
 

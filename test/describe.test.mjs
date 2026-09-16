@@ -607,3 +607,39 @@ test("the figure payload collapses the same pair, from the same extractor", () =
     { kind: "scatter", predictor: "Escore × Biomarcador", predictor_type: "n", pair: true }
   ]);
 });
+
+test("renaming an Element does not make its text stale", () => {
+  // The hash decides whether a warning icon appears beside the stored text. `title` and `footer` are
+  // IN the payload — the model needs the context — but hashing them would raise that warning on a
+  // rename, when nothing the paragraph asserts has moved. The cost of getting this wrong is not a
+  // bad hash: it is an ignored one, because a warning that cries wolf gets dismissed unread.
+  const result = run([[score, "Escore"]], [[sex, "Sexo"]]).result;
+  const hash = (meta) => buildDescribePayload(result, meta).hash;
+
+  assert.equal(hash({ title: "Escore por sexo" }), hash({ title: "Tabela 1 — desfecho primário" }));
+  assert.equal(hash({ title: "A", footer: "" }), hash({ title: "A", footer: "Fonte: coorte de 2024." }));
+
+  // Both still travel to the model, which is the point of sending them at all.
+  const payload = buildDescribePayload(result, { title: "Escore por sexo", footer: "Fonte: X." });
+  assert.equal(payload.title, "Escore por sexo");
+  assert.match(payload.footer, /Fonte: X\./);
+
+  // And what the text IS answerable to still moves it: a different analysis, a different language.
+  assert.notEqual(hash({ title: "A" }), buildDescribePayload(
+    run([[biomarker, "Biomarcador"]], [[sex, "Sexo"]]).result, { title: "A" }).hash);
+  assert.notEqual(hash({ title: "A" }), buildDescribePayload(
+    run([[score, "Escore"]], [[sex, "Sexo"]], { lang: "es_es" }).result, { title: "A" }).hash);
+});
+
+test("the same holds for a figure and for a title", () => {
+  // One helper, three payloads: the rule must not be something only the paragraph enjoys.
+  const chart = asChart([[score, "Escore"]], [[sex, "Sexo"]]);
+  assert.equal(
+    buildDescribePayload(chart, { title: "A", footer: "x" }).hash,
+    buildDescribePayload(chart, { title: "B", footer: "y" }).hash);
+
+  // A title payload never carried either field, so it is already immune — asserted so that adding
+  // one later cannot quietly reintroduce the problem.
+  const titled = buildTitlePayload(run([[score, "Escore"]], [[sex, "Sexo"]]).result);
+  assert.ok(!("title" in titled) && !("footer" in titled));
+});
