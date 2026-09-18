@@ -1,5 +1,6 @@
-// Phase 0 of the AI paragraph feature: run the SAME payloads through several models and read the
-// paragraphs side by side. Dev-only — never bundled, never shipped.
+// Phase 0 of every AI text feature: run the SAME payloads through several models and read the
+// answers side by side. Four contexts today — table paragraph, figure paragraph, element title and
+// database labels — selected with `--what`. Dev-only: never bundled, never shipped.
 //
 // This exists because the choice between models, and the wording of the editorial rules, is a
 // judgement about prose. It is not a metric, and no test can make it for you. What the script does
@@ -11,12 +12,17 @@
 //   ANTHROPIC_API_KEY=... node scripts/dev/describe-bench.mjs
 //   ANTHROPIC_API_KEY=... node scripts/dev/describe-bench.mjs --models claude-opus-5 --case n_by_q
 //   node scripts/dev/describe-bench.mjs --dry-run        # payloads only, no API call, no cost
+//   node scripts/dev/describe-bench.mjs --what title|labels
+//
+// The label cases are DATABASES, not analyses, so they are their own fixture set (LABEL_CASES) —
+// the 30 analysis cases have nothing to say about a column heading.
 
 import Anthropic from '@anthropic-ai/sdk';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import { z } from 'zod';
 import { Statz } from '../../index.js';
 import describe from '../../json/describe.js';
+import standardize from '../../json/standardize.js';
 import { parseFixture } from './load-fixture.mjs';
 import statistics from '../../test/helpers/stdlib_stats.mjs';
 import jStat from 'jstat';
@@ -29,6 +35,7 @@ import {
   SHAPE_RULES, CHART_KIND_RULES, CHART_LAYOUT_RULES, PERCENT_BY_RULES,
   CONDITIONAL_RULES, TITLE_RULES, chartRules, buildUserMessage, buildTitleMessage
 } from '../../../bubblescripts/src/describe-rules.js';
+import { buildLabelsMessage } from '../../../bubblescripts/src/standardize-rules.js';
 
 
 globalThis.Statz = Statz;
@@ -152,13 +159,6 @@ REGISTER
 
 /** Which fixed system prompt this payload is answered with. */
 const invariantsFor = (payload) => (payload?.shape === 'chart' ? CHART_INVARIANTS : TABLE_INVARIANTS);
-
-
-
-
-
-
-
 
 const ParagraphSchema = z.object({
   paragraph: z.string().describe('The single descriptive paragraph, plain text.')
@@ -402,6 +402,135 @@ const CASES = {
 const LANG_CASES = ['en_us', 'es_es'];
 
 // ---------------------------------------------------------------------------
+// The fourth context: standardising column LABELS
+// ---------------------------------------------------------------------------
+
+/**
+ * Shares no block with the other three, and that is not an oversight.
+ *
+ * LANGUAGE_RULES cannot be reused: it says "write only in the language named by lang", and this task
+ * has no lang and must not translate — the exact opposite instruction. SHARED_PROHIBITIONS cannot be
+ * reused either: every line in it is about prose ("no markdown, one paragraph", "never identify a
+ * table by number"), and the answer here is a list. Forcing a share would import rules that cannot
+ * apply, which is the failure the conditional split exists to prevent.
+ *
+ * Derived from `r.agent.header.review` in the R pipeline. That prompt ports almost whole — unlike the
+ * body one, whose "minusculas sem diacriticos" rule exists only because R defers presentation to
+ * Report_translate.json, a stage Stat-z does not have.
+ */
+const LABELS_INVARIANTS = `You standardise the column labels of a research database, so that they read well as row headings in a report's tables.
+
+You are given every column, IN ORDER, with its "label" — what the report prints today, and the only thing you propose on — and its "type" (q qualitative, n numeric, l list).
+
+A column marked "raw": true still carries the spreadsheet's own header as its label: nobody has chosen it, and it is where your help is worth most. A column WITHOUT that mark has a label a researcher already wrote. Treat its WORDS as deliberate: leave them alone unless they break one of the rules below, because swapping a good phrasing for a different good phrasing is churn and not improvement. Spelling, accents and capitalisation are not phrasing. Fix those wherever you find them, marked or not.
+
+LANGUAGE — THIS OVERRIDES EVERY OTHER RULE
+- The labels are in the researcher's own language and they stay in it. NEVER TRANSLATE. Correct spelling, accents and grammar WITHIN the language you find: a Portuguese label comes back Portuguese, an English one English.
+- No target language is named anywhere in this task, and that is deliberate — there is nothing to translate to.
+- These instructions are in English. None of it is text to reproduce.
+
+WHAT TO WRITE
+- Only the columns you would CHANGE. Each as its "col_hash", copied exactly, and the new "label". Leaving a good label alone is the expected answer, not a failure to help. But this is not a budget: report EVERY column that needs anything at all, however small, and a fix that is only capitalisation is a change like any other.
+- A label is a short noun phrase that fits a table's row heading — not a question, not a sentence, not a verb. Every rule below has to land on a noun phrase.
+- Capitalise the first word only, the rest lower case (OUTCOME -> Outcome).
+- Expand an abbreviation that is a truncated ordinary word, so that it reads as that word again. Replace underscores, dots and hyphens with the spaces — or the prepositions — that the language needs to read naturally.
+- Do NOT expand an acronym that is the accepted NAME of a disease, a score or an instrument. Restore its standard written form — its capitalisation, its hyphens, its digits — and stop there. Half-decoding one is the worst outcome available: the result is neither the name the reader recognises nor the words it stands for.
+- A personal or interrogative label becomes a noun phrase made of the words it already has: drop the "you", drop the verb, drop the question mark. Do not swap those words for the clinical term for the same thing.
+- A label that is a whole questionnaire item is the ONE place you may shorten to what it MEASURES. Shorten it in the item's own vocabulary, and keep any parenthetical code exactly as given — that code is how the researcher finds the column again.
+- A CONDITIONAL label — one starting "Se sim", "If yes", "Quanto tempo após" — is incomplete on its own. Take the subject it is missing from the question immediately ABOVE it in the list, and fold it in as ONE noun phrase. Never join the two labels with a dash.
+
+WHAT NEVER TO WRITE
+- Never return a "col_hash" that was not given to you, and never invent a column.
+- Never return a label identical to the one already there.
+- Never return an empty label.
+- Never introduce a new concept. You correct, shorten and complete; you do not reinterpret what was measured.
+- No markdown, no commentary, no explanation of your choices. The list is the whole answer.`;
+
+const LabelsSchema = z.object({
+  proposals: z.array(z.object({
+    col_hash: z.string().describe('Copied exactly from the payload.'),
+    label: z.string().describe('The proposed label.')
+  })).describe('Only the columns to change.')
+});
+
+/**
+ * Databases, not analyses — which is why the label context cannot reuse the 30 cases above.
+ *
+ * Written by hand rather than run through `parseColumns`: `buildLabelsPayload` reads only the hash,
+ * the header, the label and the type, and the fixture in `core/test/fixtures` has labels far too tidy
+ * ("Sexo", "Escore") to exercise anything. These are drawn from the R archive survey and from real
+ * questionnaire exports.
+ *
+ * NO abbreviation, acronym or score here appears in LABELS_INVARIANTS, and that is the point. The
+ * first run used COMORB, FA, LESJ and CHA2DS2-VASc — every one of them a token the prompt itself
+ * spells out — so a correct answer proved nothing beyond copying, which this project has now watched
+ * the model do four times. A fixture that shares vocabulary with its own rules cannot measure.
+ *
+ * The score column reads "escore_hasbled" and not "hasbled" because the second is unrecoverable: with
+ * no hyphen and no context, "hasbled" is also the English "has bled", and the model read it that way
+ * twelve times out of twelve — "Hemorragia", "Sangramento", "Hemorragia ativa". A person given that
+ * cell would guess too. A fixture whose right answer cannot be derived from its input measures the
+ * fixture, not the prompt; the word "escore" is the disambiguator a real export would carry.
+ */
+const labelCol = (col_hash, col_name, col_label, col_type = 'q') => ({ col_hash, col_name, col_label, col_type, col_del: false });
+
+const LABEL_CASES = {
+  // A questionnaire export: the case the survey says needs review in nearly every project.
+  pt_questionnaire: { db: { columns: [
+    labelCol('h1', 'IDADE', 'IDADE', 'n'),
+    labelCol('h2', 'sexo', 'Sexo'),
+    labelCol('h3', 'dt_admissao', 'dt_admissao'),
+    labelCol('h4', 'ANTEC_PESS', 'ANTEC_PESS', 'l'),
+    labelCol('h5', 'voce_sente_dor', 'Você sente dor?'),
+    labelCol('h6', 'se_sim_intensidade', 'Se sim, qual a intensidade?'),
+    labelCol('h7', 'shfs', "Já notou que as mãos ou os pés ficaram muito inchados, como se estivessem cheios d'água ou pesados (SHFS)"),
+    labelCol('h8', 'temp.nefrite', 'temp.nefrite', 'n'),
+    labelCol('h9', 'dpoc', 'dpoc'),
+    labelCol('h10', 'escore_hasbled', 'escore_hasbled', 'n')
+  ] } },
+  // The same shape in English: the other direction of the never-translate rule.
+  en_registry: { db: { columns: [
+    labelCol('e1', 'PATIENT_AGE', 'PATIENT_AGE', 'n'),
+    labelCol('e2', 'did_you_smoke', 'Did you smoke?'),
+    labelCol('e3', 'if_yes_how_many_years', 'If yes, how many years?', 'n'),
+    labelCol('e4', 'discharge_dt', 'discharge_dt'),
+    labelCol('e5', 'pmh', 'pmh', 'l')
+  ] } },
+  // Already good. The survey says 86% of pairs are identities; a prompt that cannot leave things
+  // alone would show its hand here, and this is the case that measures it.
+  already_clean: { db: { columns: [
+    labelCol('c1', 'idade', 'Idade', 'n'),
+    labelCol('c2', 'sexo', 'Sexo'),
+    labelCol('c3', 'desfecho', 'Desfecho clínico'),
+    labelCol('c4', 'comorbidades', 'Comorbidades', 'l')
+  ] } },
+  // The user has ALREADY cleaned these labels by hand; only the raw headers are still ugly.
+  //
+  // This is the case `name` is most suspected in. The field is measured to help — dropping it makes
+  // the model refuse to touch `IDADE`, `dpoc` and `escore_hasbled`, because `name === label` is what
+  // says "never edited". The risk on the other side is that a STALE header drags a good label back
+  // towards it: "Tempo até a alta" is worth keeping, and "P17_A" is not an improvement on it.
+  //
+  // The right answer here is zero proposals, for the same reason as `already_clean` — but reached in
+  // spite of the headers rather than in the absence of them.
+  edited_labels: { db: { columns: [
+    labelCol('x1', 'P17_A', 'Tempo até a alta', 'n'),
+    labelCol('x2', 'voce_ja_teve_avc', 'AVC prévio'),
+    labelCol('x3', 'COMORB_1', 'Hipertensão arterial'),
+    labelCol('x4', 'VAR00023', 'Escolaridade materna'),
+    labelCol('x5', 'q7_outros_sintomas', 'Outros sintomas', 'l')
+  ] } },
+  // Forces the one conditional rule the labels context has.
+  truncated: { maxColumns: 3, db: { columns: [
+    labelCol('t1', 'nome_do_paciente', 'nome_do_paciente'),
+    labelCol('t2', 'IDADE', 'IDADE', 'n'),
+    labelCol('t3', 'voce_fuma', 'Você fuma?'),
+    labelCol('t4', 'se_sim_ha_quanto_tempo', 'Se sim, há quanto tempo?', 'n'),
+    labelCol('t5', 'obs', 'obs')
+  ] } }
+};
+
+// ---------------------------------------------------------------------------
 // Models
 // ---------------------------------------------------------------------------
 
@@ -443,6 +572,55 @@ const repeat = Math.max(1, Number((flag('repeat') ?? ['1'])[0]) || 1);
 // a bad title be traced to the element that produced it rather than to a fixture written for it.
 const what = (flag('what') ?? ['paragraph'])[0];
 const titleMode = what === 'title';
+const labelsMode = what === 'labels';
+
+/**
+ * What differs between the contexts, in one place.
+ *
+ * Three two-way ternaries were tolerable; a fourth context would have made every branch point a
+ * nested one, and a nested ternary repeated ten times is wrong exactly once and silently. Each
+ * context now declares what it answers with, and the runner asks the descriptor.
+ */
+const CTX = labelsMode
+  ? {
+    prompts: [['ROTULOS', LABELS_INVARIANTS]],
+    system: () => LABELS_INVARIANTS,
+    schema: () => LabelsSchema,
+    message: (payload) => buildLabelsMessage(payload),
+    // The answer is a list, so what gets printed is the review a human would do: each change on its
+    // own line, and a count of what was left alone — which is where the "leave it be" discipline
+    // shows or fails to.
+    read: (parsed, payload) => {
+      const proposals = parsed.proposals ?? [];
+      const current = new Map((payload.columns ?? []).map((c) => [c.col_hash, c.label]));
+      const lines = proposals.map((p) => {
+        const was = current.get(p.col_hash);
+        return '  ' + (was === undefined ? '(HASH DESCONHECIDO ' + p.col_hash + ')' : JSON.stringify(was))
+          + '\n      -> ' + JSON.stringify(p.label);
+      });
+      const untouched = (payload.columns ?? []).length - proposals.length;
+      lines.push('  (' + untouched + ' coluna(s) sem proposta)');
+      return lines.join('\n');
+    },
+    count: (parsed) => (parsed.proposals ?? []).length + ' propostas'
+  }
+  : titleMode
+    ? {
+      prompts: [['TITULO', TITLE_INVARIANTS]],
+      system: () => TITLE_INVARIANTS,
+      schema: () => TitleSchema,
+      message: (payload) => buildTitleMessage(payload),
+      read: (parsed) => parsed.title ?? '',
+      count: (parsed) => String(parsed.title ?? '').trim().split(/\s+/).filter(Boolean).length + ' palavras'
+    }
+    : {
+      prompts: [['TABELA', TABLE_INVARIANTS], ['FIGURA', CHART_INVARIANTS]],
+      system: (payload) => invariantsFor(payload),
+      schema: () => ParagraphSchema,
+      message: (payload) => buildUserMessage(payload, promptMode),
+      read: (parsed) => parsed.paragraph ?? '',
+      count: (parsed) => String(parsed.paragraph ?? '').trim().split(/\s+/).filter(Boolean).length + ' palavras'
+    };
 
 async function describeOnce(client, model, payload) {
   const cfg = MODELS[model];
@@ -450,12 +628,12 @@ async function describeOnce(client, model, payload) {
   const response = await client.messages.parse({
     model,
     max_tokens: MAX_TOKENS,
-    system: titleMode ? TITLE_INVARIANTS : invariantsFor(payload),
+    system: CTX.system(payload),
     output_config: {
       ...(cfg.effort ? { effort: cfg.effort } : {}),
-      format: zodOutputFormat(titleMode ? TitleSchema : ParagraphSchema)
+      format: zodOutputFormat(CTX.schema())
     },
-    messages: [{ role: 'user', content: titleMode ? buildTitleMessage(payload) : buildUserMessage(payload, promptMode) }]
+    messages: [{ role: 'user', content: CTX.message(payload) }]
   });
   const ms = Date.now() - started;
   // A refusal arrives as HTTP 200 with stop_reason "refusal" — never write one into a Paragraph.
@@ -463,7 +641,7 @@ async function describeOnce(client, model, payload) {
     return { ms, refused: true, text: '', usage: response.usage };
   }
   const parsed = response.parsed_output ?? {};
-  return { ms, refused: false, text: (titleMode ? parsed.title : parsed.paragraph) ?? '', usage: response.usage };
+  return { ms, refused: false, text: CTX.read(parsed, payload), count: CTX.count(parsed), usage: response.usage };
 }
 
 const cost = (usage, cfg) =>
@@ -476,15 +654,23 @@ async function main() {
   // Both printed once, in full: each is identical for every case of its kind, a run whose saved
   // output does not contain the prompts cannot be compared against a later one whose wording moved,
   // and these are the exact bodies to paste into the two Bubble connector entries.
-  const prompts = titleMode ? [['TITULO', TITLE_INVARIANTS]] : [['TABELA', TABLE_INVARIANTS], ['FIGURA', CHART_INVARIANTS]];
-  for (const [name, body] of prompts) {
+  for (const [name, body] of CTX.prompts) {
     console.log('\n' + '#'.repeat(78));
     console.log('# SYSTEM PROMPT — ' + name + ' (fixo — vai para o API Connector)');
     console.log('#'.repeat(78));
     console.log(body);
   }
-  const keys = (only ?? Object.keys(CASES)).filter((k) => CASES[k]);
-  const jobs = [];
+  // Labels are measured over DATABASES, not analyses, so they bring their own cases. Reusing the
+  // 30 above would have meant inventing a database per analysis — fixtures written for the test
+  // rather than for the thing being tested.
+  const keys = labelsMode ? [] : (only ?? Object.keys(CASES)).filter((k) => CASES[k]);
+  const jobs = labelsMode
+    ? (only ?? Object.keys(LABEL_CASES)).filter((k) => LABEL_CASES[k]).map((key) => ({
+      key,
+      lang: 'sem idioma-alvo',
+      payload: standardize.buildLabelsPayload(LABEL_CASES[key].db, { maxColumns: LABEL_CASES[key].maxColumns })
+    }))
+    : [];
   for (const key of keys) {
     const out = CASES[key].run();
     const payload = titleMode
@@ -501,7 +687,7 @@ async function main() {
   // was given, which meant the only way to re-measure a language defect was to pay for the whole
   // suite — and a language defect is exactly the kind you want to re-measure on its own, several
   // times over.
-  for (const lang of LANG_CASES) {
+  for (const lang of labelsMode ? [] : LANG_CASES) {
     const key = 'n_by_q@' + lang;
     if (only && !only.includes(key)) continue;
     const out = run([[cols.score, 'Escore']], [[cols.sex, 'Sexo']], { lang });
@@ -522,8 +708,11 @@ async function main() {
     // The table reads as escaped \t and \n inside the JSON because that is how it is sent; a
     // readable rendering here would be a different thing from the one being measured.
     console.log('--- USER PROMPT ---');
-    console.log(titleMode ? buildTitleMessage(job.payload) : buildUserMessage(job.payload, promptMode));
-    if (titleMode) {
+    console.log(CTX.message(job.payload));
+    if (labelsMode) {
+      console.log('--- rotulos atuais ---');
+      for (const c of job.payload.columns ?? []) console.log('  ' + JSON.stringify(c.label));
+    } else if (titleMode) {
       // A title payload has neither; what stands in for both is the variable list itself.
       console.log('--- variaveis ---');
       for (const v of job.payload.variables ?? []) {
