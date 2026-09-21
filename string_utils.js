@@ -18,14 +18,58 @@ export function normalize(str, minuscula) {
   return clean;
 }
 
+/** Closing brackets, each with the opener that would make it structure rather than punctuation. */
+const BRACKET_PAIRS = { ")": "(", "]": "[", "}": "{" };
+
 /**
- * Trim trailing punctuation and whitespace.
+ * Is the closer at `index` matched by an opener earlier in the string?
+ *
+ * @param {string} text
+ * @param {number} index Position of the closing bracket.
+ * @param {string} opener
+ * @param {string} closer
+ * @returns {boolean}
+ */
+function closesSomething(text, index, opener, closer) {
+  let depth = 0;
+  for (let i = 0; i < index; i++) {
+    if (text[i] === opener) depth += 1;
+    else if (text[i] === closer) depth -= 1;
+  }
+  return depth > 0;
+}
+
+/**
+ * Trim trailing punctuation and whitespace from a label, keeping a bracket that closes something.
+ *
+ * The trailing punctuation worth removing is the kind a spreadsheet header picks up by accident or
+ * by being a question: "Data da alta:", "Você sente dor?". A closing bracket is different in kind —
+ * it is one half of a pair, and the other half is still in the string.
+ *
+ * This used to be `label.replace(/[\s\p{P}]+$/u, "")`, and `\p{P}` includes the Unicode class Pe,
+ * "close punctuation". So every unit and every instrument code lost its bracket at import: "Peso
+ * (kg)" became "Peso (kg", and the questionnaire codes that the rest of the pipeline works to keep —
+ * "(SHFS)", "(PHQ-9)" — were gone before anything could keep them.
+ *
+ * An UNMATCHED closer is still stripped, because then it really is stray punctuation: "Desfecho)"
+ * gives "Desfecho". Only bracket pairs are protected; a trailing quote is not, since quotes are not
+ * reliably paired in a header.
+ *
  * @param {string} label
  * @returns {string}
  */
 export function trimPunctuation(label) {
   if (typeof label !== "string") return "";
-  return label.replace(/[\s\p{P}]+$/u, "");
+  let end = label.length;
+  while (end > 0) {
+    const ch = label[end - 1];
+    if (/\s/u.test(ch)) { end -= 1; continue; }
+    if (!/\p{P}/u.test(ch)) break;
+    const opener = BRACKET_PAIRS[ch];
+    if (opener !== undefined && closesSomething(label, end - 1, opener, ch)) break;
+    end -= 1;
+  }
+  return label.slice(0, end);
 }
 
 /**

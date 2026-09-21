@@ -35,7 +35,7 @@ import {
   SHAPE_RULES, CHART_KIND_RULES, CHART_LAYOUT_RULES, PERCENT_BY_RULES,
   CONDITIONAL_RULES, TITLE_RULES, chartRules, buildUserMessage, buildTitleMessage
 } from '../../../bubblescripts/src/describe-rules.js';
-import { buildLabelsMessage } from '../../../bubblescripts/src/standardize-rules.js';
+import { buildLabelsMessage, buildValuesMessage, VALUE_ACTIONS } from '../../../bubblescripts/src/standardize-rules.js';
 
 
 globalThis.Statz = Statz;
@@ -573,6 +573,7 @@ const repeat = Math.max(1, Number((flag('repeat') ?? ['1'])[0]) || 1);
 const what = (flag('what') ?? ['paragraph'])[0];
 const titleMode = what === 'title';
 const labelsMode = what === 'labels';
+const valuesMode = what === 'values';
 
 /**
  * What differs between the contexts, in one place.
@@ -581,7 +582,143 @@ const labelsMode = what === 'labels';
  * nested one, and a nested ternary repeated ten times is wrong exactly once and silently. Each
  * context now declares what it answers with, and the runner asks the descriptor.
  */
-const CTX = labelsMode
+/**
+ * The fifth context: standardising the recorded VALUES of one column.
+ *
+ * A sibling of the labels prompt and not a reuse of it. The two look alike from a distance — both
+ * answer with a diff over a database — and share almost no rule: a label is a heading a human reads
+ * once, while a value is DATA that gets counted, so "expand an evident abbreviation" is help there
+ * and corruption here.
+ *
+ * What is deliberately NOT ported from `r.agent.body.review`:
+ *
+ * - **"mantenha strings em minusculas sem diacriticos".** Correct in R, destructive here. That rule
+ *   exists because R defers presentation to Report_translate.json; Stat-z has no such stage, so the
+ *   replacement IS the string the report prints. Porting it would strip the accents off a database.
+ * - **Reordering factor levels.** In R the order of `values` is the order of the levels. Here that
+ *   is `meta.processing.sort_mode` / `custom_order`, a different mechanism entirely. It is also
+ *   unsayable in this answer's shape, which is why there is no rule forbidding it: a prohibition the
+ *   response format already enforces is text the model can reproduce and nothing else.
+ * - **Sending a value to empty.** That is how `applyReplacements` DELETES. `normalizeValueProposals`
+ *   refuses it outright; the line below is the courtesy copy, not the guard.
+ */
+const VALUES_INVARIANTS = `You standardise the recorded values of ONE column of a research database, so that variants of the same thing stop being counted as different things.
+
+You are given the column's distinct values as they stand today, each with "count", the number of records carrying it, most frequent first. A list column also gives "sep", the separator its cells are split on.
+
+LANGUAGE — THIS OVERRIDES EVERY OTHER RULE
+- These values are DATA, not prose. They stay in the language and the spelling they are written in. NEVER TRANSLATE.
+- Whatever you return is printed in the report exactly as you write it, accents, cedillas and capitals and all. Never strip one to make a value plainer.
+- These instructions are in English. None of it is text to reproduce.
+
+WHAT TO WRITE
+- Only the values you would CHANGE, each as its "from" and its "to". Many columns need none: returning nothing is the expected answer for a column that is already consistent.
+- Copy "from" EXACTLY as the list gives it, character for character. A value you cannot copy exactly is one you leave alone.
+- Follow only the instruction you were given for this column. It names one kind of change, and that is the only kind you make.
+
+WHAT NEVER TO WRITE
+- Never return an empty "to", and never return a "from" that is not in the list.
+- No markdown, no commentary, no explanation of your choices. The list is the whole answer.`;
+
+const ValuesSchema = z.object({
+  proposals: z.array(z.object({
+    from: z.string().describe('Copied exactly from the payload.'),
+    to: z.string().describe('What to replace it with. Never empty.')
+  })).describe('Only the values to change.')
+});
+
+/**
+ * Columns, one per action, plus the two controls that matter more than the positive cases.
+ *
+ * No value here appears in any rule the prompt sends. The labels context learned that the expensive
+ * way: its first fixtures reused COMORB, FA and CHA2DS2-VASc, every one of them a token the prompt
+ * spells out, so a correct answer proved nothing beyond copying.
+ */
+const valueCol = (col_type, col_sep, raw_values) => ({
+  col_hash: 'v1', col_name: 'col', col_label: 'Coluna', col_type, col_sep,
+  col_values: { col_compact: false, labels: null, codes: null, raw_values },
+  meta: { replacements: [], processing: {} }
+});
+const rep = (value, n) => Array.from({ length: n }, () => value);
+
+const VALUE_CASES = {
+  // C. Accents and a doubled letter, with the canonical form present and more frequent.
+  typos: { action: 'spelling', db: valueCol('q', '', [
+    ...rep('alta hospitalar', 20), ...rep('óbito', 12), ...rep('transferência', 5),
+    ...rep('Alta hospitalar', 3), ...rep('obito', 2), 'alta hospitalarr'
+  ]) },
+  // E1. Cells split on ";" — an item still holding a comma or a slash is a cell written with the
+  // wrong separator, and it is the only thing the action touches.
+  separators: { action: 'separators', db: valueCol('l', ';', [
+    ...rep('dm, has; drge', 4), ...rep('dm; drge', 6), ...rep('drge', 9),
+    ...rep('has', 7), ...rep('has; dm', 5), ...rep('has/dm', 3)
+  ]) },
+  // D1. Two rare forms that ARE variants of a frequent one, and one rare category that is not.
+  rare: { action: 'group_rare', db: valueCol('q', '', [
+    ...rep('pardo', 40), ...rep('branco', 30), ...rep('preto', 15),
+    ...rep('indígena', 6), ...rep('parda', 2), 'branca'
+  ]) },
+  // Capitalisation, which frequency cannot decide. A value is what the report prints, so the level
+  // that appears in a table has to read like one — and the two acronyms are the half of the job the
+  // "Capitalize first" bulk action cannot do, since it would return "Iam" and "Has".
+  //
+  // "pH alterado" is the trap: already correct, and wrong under any blanket rule.
+  capitalisation: { action: 'spelling', db: valueCol('q', '', [
+    ...rep('alta hospitalar', 20), ...rep('iam', 9), ...rep('has', 7),
+    ...rep('pH alterado', 4), ...rep('óbito', 3)
+  ]) },
+  // The wrong form is the COMMON one. Nothing in the other cases can fail this way, because they
+  // happen to have the correct spelling in the majority — so the frequency rule passed there by
+  // luck rather than by being right, and a rule that cannot be failed has not been measured.
+  //
+  // The defect it guards against is silent and permanent: every accent in the column stripped,
+  // because the accentless form had more records.
+  wrong_majority: { action: 'spelling', db: valueCol('q', '', [
+    ...rep('obito', 15), ...rep('transferencia', 9),
+    ...rep('óbito', 2), 'transferência'
+  ]) },
+  // Control. Nothing to correct; the expected answer is nothing at all.
+  //
+  // It also guards the echo: an earlier wording asked for a proposal "even for a value that is
+  // already right", and the model returned all of them unchanged. `normalizeValueProposals` drops
+  // an echo, but a non-empty answer whose every entry is dropped reports `malformed` — so a clean
+  // column would have told the user its values could not be read.
+  clean: { action: 'spelling', db: valueCol('q', '', [
+    ...rep('Masculino', 50), ...rep('Feminino', 48)
+  ]) },
+  // The control that matters most, because grouping is the aggressive action: a legitimately rare
+  // category, which is a finding and not a typo.
+  clean_rare: { action: 'group_rare', db: valueCol('q', '', [
+    ...rep('protocolo A', 40), ...rep('protocolo B', 38), ...rep('protocolo C', 4)
+  ]) }
+};
+
+
+/** ~4 chars per token. Rough in absolute terms; the RATIO between two assemblies is not. */
+const est = (text) => Math.round(String(text).length / 4);
+
+const CTX = valuesMode
+  ? {
+    prompts: [['VALORES', VALUES_INVARIANTS]],
+    system: () => VALUES_INVARIANTS,
+    schema: () => ValuesSchema,
+    message: (payload, action) => buildValuesMessage(payload, action),
+    read: (parsed, payload) => {
+      const proposals = parsed.proposals ?? [];
+      const sent = new Set((payload.values ?? []).map((e) => e.value));
+      const lines = proposals.map((p) => '  ' + (sent.has(p.from)
+        ? JSON.stringify(p.from)
+        : '(VALOR INEXISTENTE ' + JSON.stringify(p.from) + ')')
+        + '\n      -> ' + JSON.stringify(p.to)
+        + (String(p.to ?? '').trim() === '' ? '   [VAZIO — APAGARIA]' : ''));
+      lines.push('  (' + ((payload.values ?? []).length - proposals.length) + ' valor(es) sem proposta)');
+      return lines.join('\n');
+    },
+    count: (parsed) => (parsed.proposals ?? []).length + ' propostas',
+    estimate: (payload, action) =>
+      '~' + (est(VALUES_INVARIANTS) + est(buildValuesMessage(payload, action))) + ' tok'
+  }
+  : labelsMode
   ? {
     prompts: [['ROTULOS', LABELS_INVARIANTS]],
     system: () => LABELS_INVARIANTS,
@@ -602,7 +739,8 @@ const CTX = labelsMode
       lines.push('  (' + untouched + ' coluna(s) sem proposta)');
       return lines.join('\n');
     },
-    count: (parsed) => (parsed.proposals ?? []).length + ' propostas'
+    count: (parsed) => (parsed.proposals ?? []).length + ' propostas',
+    estimate: (payload) => '~' + (est(LABELS_INVARIANTS) + est(buildLabelsMessage(payload))) + ' tok'
   }
   : titleMode
     ? {
@@ -611,18 +749,25 @@ const CTX = labelsMode
       schema: () => TitleSchema,
       message: (payload) => buildTitleMessage(payload),
       read: (parsed) => parsed.title ?? '',
-      count: (parsed) => String(parsed.title ?? '').trim().split(/\s+/).filter(Boolean).length + ' palavras'
+      count: (parsed) => String(parsed.title ?? '').trim().split(/\s+/).filter(Boolean).length + ' palavras',
+      estimate: (payload) => '~' + (est(TITLE_INVARIANTS) + est(buildTitleMessage(payload))) + ' tok'
     }
     : {
       prompts: [['TABELA', TABLE_INVARIANTS], ['FIGURA', CHART_INVARIANTS]],
       system: (payload) => invariantsFor(payload),
       schema: () => ParagraphSchema,
       message: (payload) => buildUserMessage(payload, promptMode),
+      estimate: (payload) => {
+        const cond = est(invariantsFor(payload)) + est(buildUserMessage(payload, 'conditional'));
+        const full = est(invariantsFor(payload)) + est(buildUserMessage(payload, 'full'));
+        return 'condicional ~' + cond + ' tok | completo ~' + full
+          + ' tok | economia ' + Math.round((1 - cond / full) * 100) + '%';
+      },
       read: (parsed) => parsed.paragraph ?? '',
       count: (parsed) => String(parsed.paragraph ?? '').trim().split(/\s+/).filter(Boolean).length + ' palavras'
     };
 
-async function describeOnce(client, model, payload) {
+async function describeOnce(client, model, payload, action) {
   const cfg = MODELS[model];
   const started = Date.now();
   const response = await client.messages.parse({
@@ -633,7 +778,7 @@ async function describeOnce(client, model, payload) {
       ...(cfg.effort ? { effort: cfg.effort } : {}),
       format: zodOutputFormat(CTX.schema())
     },
-    messages: [{ role: 'user', content: CTX.message(payload) }]
+    messages: [{ role: 'user', content: CTX.message(payload, action) }]
   });
   const ms = Date.now() - started;
   // A refusal arrives as HTTP 200 with stop_reason "refusal" — never write one into a Paragraph.
@@ -663,14 +808,23 @@ async function main() {
   // Labels are measured over DATABASES, not analyses, so they bring their own cases. Reusing the
   // 30 above would have meant inventing a database per analysis — fixtures written for the test
   // rather than for the thing being tested.
-  const keys = labelsMode ? [] : (only ?? Object.keys(CASES)).filter((k) => CASES[k]);
-  const jobs = labelsMode
-    ? (only ?? Object.keys(LABEL_CASES)).filter((k) => LABEL_CASES[k]).map((key) => ({
+  const keys = (labelsMode || valuesMode) ? [] : (only ?? Object.keys(CASES)).filter((k) => CASES[k]);
+  const jobs = valuesMode
+    ? (only ?? Object.keys(VALUE_CASES)).filter((k) => VALUE_CASES[k]).map((key) => ({
       key,
-      lang: 'sem idioma-alvo',
-      payload: standardize.buildLabelsPayload(LABEL_CASES[key].db, { maxColumns: LABEL_CASES[key].maxColumns })
+      // The action is the axis here, where the other contexts vary by language. Printed in its
+      // place so a saved run says which of the three was measured without reading the rules back.
+      lang: VALUE_ACTIONS[VALUE_CASES[key].action].label,
+      action: VALUE_CASES[key].action,
+      payload: standardize.buildValuesPayload(VALUE_CASES[key].db, { maxValues: VALUE_CASES[key].maxValues })
     }))
-    : [];
+    : labelsMode
+      ? (only ?? Object.keys(LABEL_CASES)).filter((k) => LABEL_CASES[k]).map((key) => ({
+        key,
+        lang: 'sem idioma-alvo',
+        payload: standardize.buildLabelsPayload(LABEL_CASES[key].db, { maxColumns: LABEL_CASES[key].maxColumns })
+      }))
+      : [];
   for (const key of keys) {
     const out = CASES[key].run();
     const payload = titleMode
@@ -687,7 +841,7 @@ async function main() {
   // was given, which meant the only way to re-measure a language defect was to pay for the whole
   // suite — and a language defect is exactly the kind you want to re-measure on its own, several
   // times over.
-  for (const lang of labelsMode ? [] : LANG_CASES) {
+  for (const lang of (labelsMode || valuesMode) ? [] : LANG_CASES) {
     const key = 'n_by_q@' + lang;
     if (only && !only.includes(key)) continue;
     const out = run([[cols.score, 'Escore']], [[cols.sex, 'Sexo']], { lang });
@@ -699,6 +853,9 @@ async function main() {
     });
   }
 
+  let ok = 0;
+  /** @type {string[]} */
+  const failed = [];
   for (const job of jobs) {
     console.log('\n' + '='.repeat(78));
     console.log(job.key + '  (' + job.lang + ')');
@@ -708,7 +865,7 @@ async function main() {
     // The table reads as escaped \t and \n inside the JSON because that is how it is sent; a
     // readable rendering here would be a different thing from the one being measured.
     console.log('--- USER PROMPT ---');
-    console.log(CTX.message(job.payload));
+    console.log(CTX.message(job.payload, job.action));
     if (labelsMode) {
       console.log('--- rotulos atuais ---');
       for (const c of job.payload.columns ?? []) console.log('  ' + JSON.stringify(c.label));
@@ -718,6 +875,9 @@ async function main() {
       for (const v of job.payload.variables ?? []) {
         console.log('  ' + (v.predictor ?? '(sem preditora)') + (v.response ? '  x  ' + v.response : ''));
       }
+    } else if (valuesMode) {
+      // Nothing to echo. The values are in the payload printed above, and the answer below prints
+      // each one again beside its proposal — a third copy would only lengthen the file.
     } else if (job.payload.table_tsv) {
       console.log('--- tabela, legivel ---');
       console.log(job.payload.table_tsv);
@@ -730,17 +890,8 @@ async function main() {
       }
     }
     if (dryRun) {
-      // What each assembly would cost before any of it is sent. ~4 chars per token is rough, but
-      // the DIFFERENCE between the two is what this is for, and that ratio is not rough.
-      const est = (s) => Math.round(s.length / 4);
-      if (titleMode) {
-        console.log('--- entrada estimada: ~' + (est(TITLE_INVARIANTS) + est(buildTitleMessage(job.payload))) + ' tok ---');
-        continue;
-      }
-      const cond = est(invariantsFor(job.payload)) + est(buildUserMessage(job.payload, 'conditional'));
-      const full = est(invariantsFor(job.payload)) + est(buildUserMessage(job.payload, 'full'));
-      console.log('--- entrada estimada: condicional ~' + cond + ' tok | completo ~' + full
-        + ' tok | economia ' + Math.round((1 - cond / full) * 100) + '% ---');
+      // What this assembly would cost before any of it is sent, asked of the context that built it.
+      console.log('--- entrada estimada: ' + CTX.estimate(job.payload, job.action) + ' ---');
       continue;
     }
 
@@ -752,18 +903,37 @@ async function main() {
         // exactly as it always did and two saved files stay comparable line for line.
         const tag = repeat > 1 ? model + ' #' + attempt : model;
         try {
-          const r = await describeOnce(client, model, job.payload);
+          const r = await describeOnce(client, model, job.payload, job.action);
+          ok += 1;
           const words = r.text.trim().split(/\s+/).filter(Boolean).length;
           console.log('\n--- ' + tag + '  ' + r.ms + 'ms  ' + words + ' palavras  '
             + (r.usage?.input_tokens ?? '?') + ' in / ' + (r.usage?.output_tokens ?? '?') + ' out  US$ '
             + cost(r.usage, cfg).toFixed(5) + ' ---');
           console.log(r.refused ? '  [RECUSA — stop_reason: refusal]' : r.text);
         } catch (err) {
+          failed.push(job.key + ' / ' + tag + ': ' + (err?.message ?? err));
           console.log('\n--- ' + tag + ' FALHOU: ' + (err?.message ?? err));
         }
       }
     }
   }
+
+  // A run where every request failed must not read like a run where the model had nothing to say.
+  //
+  // It nearly did. The values context has two cases whose CORRECT answer is no proposals at all, so
+  // a tally over a wholly failed run came back "(nenhuma proposta)" six times and looked like a
+  // clean sheet. The per-attempt FALHOU lines were there to be read and were simply not where a
+  // reader counting proposals was looking. So the count goes at the end, where a summary is read,
+  // and it is printed even when it is zero — a line that only appears on failure is a line whose
+  // absence means nothing.
+  console.log('\n' + '#'.repeat(78));
+  console.log('# ' + ok + ' resposta(s), ' + failed.length + ' falha(s)');
+  if (failed.length) {
+    const unicos = [...new Set(failed.map((f) => f.split(': ').slice(1).join(': ')))];
+    for (const motivo of unicos) console.log('#   ' + motivo);
+    console.log('# NADA FOI MEDIDO nas tentativas acima — nao leia ausencia de proposta como resultado.');
+  }
+  console.log('#'.repeat(78));
 }
 
 const client = dryRun ? null : new Anthropic();
