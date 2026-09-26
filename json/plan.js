@@ -1,0 +1,295 @@
+// @ts-check
+// Payloads for the AI that organises a database's variables into analysis BLOCKS.
+//
+// Two payloads, because the feature asks the model two questions with a human review in between:
+// `buildTriagePayload` asks which columns belong to the study at all, and `buildBlocksPayload` — over
+// only the survivors — asks how the kept ones group into descriptive and inferential elements.
+//
+// Sibling of `standardize.js` and NOT a reuse of it. The standardisation payloads describe columns so
+// the model can correct them; these describe columns so the model can REASON about them, which needs
+// different facts: how many records, how many are missing, how many distinct values, and — for the
+// blocks call — the actual level counts, because a categorical with a single level cannot support a
+// relationship and the model has no way to know that except by counting.
+
+import { fnv1a, canonicalStringify } from './hashing.js';
+import factors from './factors.js';
+import variants from './variants.js';
+
+/** @type {any} */
+const ns = {};
+
+/**
+ * Counted separately from the other payload versions, as they are from each other: the five contexts
+ * change for unrelated reasons, and one shared number would force a deployment on every context that
+ * did not move.
+ */
+ns.PLAN_PAYLOAD_VERSION = 1;
+
+/**
+ * Columns sent before either payload is truncated.
+ *
+ * Matches `STANDARDIZE_MAX_COLUMNS`, and for the same reason: a database past this size is not one
+ * the model can hold in mind at once, and the honest answer is to say so rather than to send more.
+ */
+ns.PLAN_MAX_COLUMNS = 120;
+
+/**
+ * Levels sent per qualitative or list column in the BLOCKS payload.
+ *
+ * Small on purpose. What the model needs from the levels is the shape of the variable — is it binary,
+ * is it a handful of categories, is it a free-text field wearing a factor's clothes — and the first
+ * few most frequent levels answer that. The rest is payload weight: 120 columns at 20 levels each
+ * would swamp the objectives, which are the part that actually decides anything.
+ */
+ns.PLAN_MAX_LEVELS = 8;
+
+/**
+ * Characters kept from each free-text field of the study context.
+ *
+ * The objectives are the most valuable part of this payload and the least controlled: they are typed
+ * by the researcher, and somebody will paste a whole dissertation. The cap protects the cost and the
+ * model's attention, and it is the reason a cap exists at all — the endpoint's own guard against a
+ * hostile paste is the output schema, not the length.
+ */
+ns.PLAN_MAX_CONTEXT_CHARS = 4000;
+
+/**
+ * The study context, trimmed and capped, or `null` when there is none to send.
+ *
+ * It travels INSIDE the payload rather than beside it in the message, because the hash has to follow
+ * it: the same database with different objectives is a different question, and a hash that could not
+ * tell them apart would report two runs as one.
+ *
+ * @param {any} context
+ * @returns {any}
+ */
+function readContext(context) {
+  if (!context || typeof context !== 'object') return null;
+  const cap = (value) => String(value ?? '').trim().slice(0, ns.PLAN_MAX_CONTEXT_CHARS);
+  /** @type {any} */
+  const out = {};
+  for (const key of ['title', 'objectives', 'expected']) {
+    const value = cap(context[key]);
+    // Omitted rather than empty: an empty field in the payload is a field the model will try to
+    // honour, and "" is not an objective.
+    if (value) out[key] = value;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/**
+ * @typedef {Object} TriageEntry
+ * @property {string} col_hash
+ * @property {string} label
+ * @property {string} type  `q` | `n` | `l`
+ * @property {number} n  Records in the column.
+ * @property {number} n_missing
+ * @property {number} n_unique  Distinct non-missing values; for a list, distinct ITEMS.
+ */
+
+/**
+ * Per-column facts shared by both payloads.
+ *
+ * Read from the RESOLVED column — replacements and processing applied — because that is what the
+ * report will print, and a model reasoning about levels the user has already merged away would
+ * propose blocks about a database that no longer exists.
+ *
+ * @param {any} column
+ * @returns {{entry: TriageEntry, items: {Value: string, Count: number}[], type: string, sep: string}|null}
+ */
+function readColumn(column) {
+  if (!column || !column.col_hash) return null;
+  const type = String(column.col_type ?? 'q');
+  const sep = String(column.col_sep ?? (type === 'l' ? ';' : ''));
+
+  const resolved = factors.resolveColumn(column);
+  const values = factors.decodeColumn(resolved);
+  if (!Array.isArray(values)) return null;
+
+  let missing = 0;
+  for (const value of values) if (factors.isMissingValue(value, /** @type {any} */ (type), sep)) missing += 1;
+
+  // `includeEmpty: false` already drops missing values and, on a list, the empty pieces of a split
+  // cell — see the note in `buildValuesPayload`, where an outer re-check proved unreachable.
+  const items = factors.getIndividualItemsWithCount(resolved, {
+    splitList: type === 'l',
+    includeEmpty: false,
+    sortByCount: 'desc'
+  });
+
+  return {
+    type,
+    sep,
+    items,
+    entry: {
+      col_hash: String(column.col_hash),
+      label: String(column.col_label ?? column.col_name ?? ''),
+      type,
+      n: values.length,
+      n_missing: missing,
+      n_unique: items.length
+    }
+  };
+}
+
+/**
+ * Columns that are eligible to be sent at all: imported, identifiable, and readable.
+ *
+ * `col_del` is honoured but never WRITTEN by this feature. A column the user excluded from the
+ * database is excluded from the study; a column the triage step leaves unchecked is merely absent
+ * from ONE file, and writing `col_del` from here would turn a per-file decision into a per-database
+ * one behind the user's back.
+ *
+ * @param {any} dbData
+ * @returns {any[]}
+ */
+function usableColumns(dbData) {
+  const all = Array.isArray(dbData?.columns) ? dbData.columns : [];
+  return all.filter((column) => column && column.col_del !== true && column.col_hash);
+}
+
+/**
+ * Which columns belong to this study at all.
+ *
+ * Deliberately the cheaper of the two payloads: no levels, no statistics. What this call decides is
+ * whether a column is an identifier, a free-text note, or an administrative field nobody will
+ * analyse, and `n_unique` against `n` answers that — a column with as many distinct values as records
+ * is a key, not a variable. Sending the levels here would double the cost to add nothing.
+ *
+ * **`lang` is sent**, as it is for the blocks call. Triage returns a REASON for each column it
+ * drops, and that reason is read by the researcher — it is prose, and prose has a language. An
+ * earlier version left it out on the theory that triage only decides yes or no; measured over eight
+ * runs, fifteen of twenty-nine reasons came back in English against Portuguese objectives.
+ *
+ * @param {any} dbData  Parsed `Db_data` — the `parseColumns` shape.
+ * @param {{context?: any, lang?: string, maxColumns?: number}=} meta
+ * @returns {any}
+ */
+ns.buildTriagePayload = function (dbData, meta = {}) {
+  const usable = usableColumns(dbData);
+  if (usable.length === 0) return null;
+
+  const maxColumns = Number.isFinite(meta.maxColumns) && Number(meta.maxColumns) > 0
+    ? Number(meta.maxColumns)
+    : ns.PLAN_MAX_COLUMNS;
+  const kept = usable.slice(0, maxColumns);
+
+  const columns = [];
+  for (const column of kept) {
+    const read = readColumn(column);
+    if (read) columns.push(read.entry);
+  }
+  if (columns.length === 0) return null;
+
+  /** @type {any} */
+  const payload = { version: ns.PLAN_PAYLOAD_VERSION };
+  if (meta.lang) payload.lang = String(meta.lang);
+  const context = readContext(meta.context);
+  if (context) payload.context = context;
+  payload.columns = columns;
+  payload.truncated = kept.length < usable.length ? { kept: kept.length, total: usable.length } : null;
+  payload.hash = fnv1a(canonicalStringify(payload));
+  return payload;
+};
+
+/**
+ * How the kept columns group into blocks.
+ *
+ * **`lang` IS sent here**, unlike the labels and values payloads. Those correct DATA, and data is
+ * never translated; this one writes element TITLES, which are prose the researcher reads. The
+ * contrast is worth stating in both places, because a reader who has just internalised "standardise
+ * never sends lang" will read its presence here as an oversight.
+ *
+ * **Numbers, not formatted strings.** `describeDataset` already summarises a database for a model —
+ * `summarizeElementDatabases` is the precedent — but it returns localised text ("12,3 ± 4,5"). The
+ * judgement asked for here is statistical: whether a variable varies enough to sit on either side of
+ * a relationship. That judgement should rest on numbers, not on a string whose shape depends on a
+ * locale.
+ *
+ * @param {any} dbData  Parsed `Db_data`.
+ * @param {string[]} keptHashes  The `col_hash`es that survived triage and the user's review.
+ * @param {{context?: any, lang?: string, maxColumns?: number, maxLevels?: number}=} meta
+ * @returns {any}
+ */
+ns.buildBlocksPayload = function (dbData, keptHashes, meta = {}) {
+  const wanted = new Set((Array.isArray(keptHashes) ? keptHashes : []).map((h) => String(h)));
+  if (wanted.size === 0) return null;
+
+  // Filtered from the database rather than built from `keptHashes`, so column ORDER is the
+  // database's own. A payload ordered by whatever the UI happened to hand over would put neighbouring
+  // questionnaire items apart, and neighbouring items are the ones that belong in the same block.
+  const usable = usableColumns(dbData).filter((column) => wanted.has(String(column.col_hash)));
+  if (usable.length === 0) return null;
+
+  const maxColumns = Number.isFinite(meta.maxColumns) && Number(meta.maxColumns) > 0
+    ? Number(meta.maxColumns)
+    : ns.PLAN_MAX_COLUMNS;
+  const maxLevels = Number.isFinite(meta.maxLevels) && Number(meta.maxLevels) > 0
+    ? Number(meta.maxLevels)
+    : ns.PLAN_MAX_LEVELS;
+  const kept = usable.slice(0, maxColumns);
+
+  const columns = [];
+  for (const column of kept) {
+    const read = readColumn(column);
+    if (!read) continue;
+    /** @type {any} */
+    const entry = { ...read.entry };
+
+    if (read.type === 'n') {
+      const numbers = [];
+      for (const item of read.items) {
+        const parsed = variants.parseNumericSafe(item.Value);
+        if (Number.isFinite(parsed)) for (let i = 0; i < item.Count; i += 1) numbers.push(parsed);
+      }
+      if (numbers.length > 0) entry.stats = describeNumbers(numbers);
+    } else {
+      entry.levels = read.items.slice(0, maxLevels)
+        .map((item) => ({ value: String(item.Value), count: Number(item.Count) }));
+      // Said out loud rather than left to be inferred from a short list, because the count is what
+      // tells the model a variable is a category and not a key, and a silently cut list looks like a
+      // small one.
+      if (read.items.length > maxLevels) entry.levels_truncated = read.items.length;
+    }
+    columns.push(entry);
+  }
+  if (columns.length === 0) return null;
+
+  /** @type {any} */
+  const payload = { version: ns.PLAN_PAYLOAD_VERSION };
+  if (meta.lang) payload.lang = String(meta.lang);
+  const context = readContext(meta.context);
+  if (context) payload.context = context;
+  payload.columns = columns;
+  payload.truncated = kept.length < usable.length ? { kept: kept.length, total: usable.length } : null;
+  payload.hash = fnv1a(canonicalStringify(payload));
+  return payload;
+};
+
+/**
+ * min / max / mean / sd, rounded to something a model can read.
+ *
+ * Four numbers and not the ten that `getNumericalSummaryByGroup` computes, because the question here
+ * is only "does this vary, and over what range". Median and IQR would be more faithful to a skewed
+ * distribution and are exactly the kind of fidelity that matters when REPORTING a variable — which is
+ * the job of the analysis options, not of this payload.
+ *
+ * @param {number[]} numbers
+ * @returns {{min: number, max: number, mean: number, sd: number}}
+ */
+function describeNumbers(numbers) {
+  const n = numbers.length;
+  const min = Math.min(...numbers);
+  const max = Math.max(...numbers);
+  const mean = numbers.reduce((sum, value) => sum + value, 0) / n;
+  // Sample standard deviation, undefined for a single record rather than zero: one value has no
+  // spread, and reporting 0 would read as "this variable is constant".
+  const sd = n > 1
+    ? Math.sqrt(numbers.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (n - 1))
+    : null;
+
+  const round = (value) => (value === null ? null : Math.round(value * 1000) / 1000);
+  return /** @type {any} */ ({ min: round(min), max: round(max), mean: round(mean), sd: round(sd) });
+}
+
+export default ns;

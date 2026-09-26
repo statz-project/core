@@ -36,6 +36,8 @@ import {
   CONDITIONAL_RULES, TITLE_RULES, chartRules, buildUserMessage, buildTitleMessage
 } from '../../../bubblescripts/src/describe-rules.js';
 import { buildLabelsMessage, buildValuesMessage, VALUE_ACTIONS } from '../../../bubblescripts/src/standardize-rules.js';
+import { buildTriageMessage, buildBlocksMessage } from '../../../bubblescripts/src/plan-rules.js';
+import planPayloads from '../../json/plan.js';
 
 
 globalThis.Statz = Statz;
@@ -574,6 +576,9 @@ const what = (flag('what') ?? ['paragraph'])[0];
 const titleMode = what === 'title';
 const labelsMode = what === 'labels';
 const valuesMode = what === 'values';
+const triageMode = what === 'triage';
+const blocksMode = what === 'blocks';
+const planMode = triageMode || blocksMode;
 
 /**
  * What differs between the contexts, in one place.
@@ -697,7 +702,288 @@ const VALUE_CASES = {
 /** ~4 chars per token. Rough in absolute terms; the RATIO between two assemblies is not. */
 const est = (text) => Math.round(String(text).length / 4);
 
-const CTX = valuesMode
+
+// ---------------------------------------------------------------------------
+// The sixth and seventh contexts: planning a File out of a database
+// ---------------------------------------------------------------------------
+
+/**
+ * Triage — which columns belong to the study at all.
+ *
+ * The cheap half of the pair, and the one whose failure is cheapest to recover from: the researcher
+ * sees a checkbox list and fixes it. That asymmetry is written into the prompt as "when in doubt,
+ * KEEP", because the two errors do not cost the same — an extra column is one click, a missing one
+ * is re-reading the list.
+ */
+const TRIAGE_INVARIANTS = `You decide which columns of a research database belong to a study, given what the study says it is about.
+
+You are given the study's title and objectives, and every column with its "label", its "type" (q qualitative, n numeric, l list) and three counts: "n" records, "n_missing" of them empty, and "n_unique" distinct values.
+
+WHAT TO KEEP
+- A column a stated objective needs, whether to be analysed or to characterise the subjects it is about.
+- A column an objective NAMES, always. If the study says it will measure something, compare it or describe it, that column belongs to the study whatever its counts look like.
+- A numeric column, unless its label says it holds a code or a record number. A measurement — an age, a score, a laboratory result — takes its own value in nearly every subject by nature, and that is what makes it analysable. Never read a numeric column as an identifier merely because its values are all different.
+- When in doubt, KEEP. The researcher reviews this list and unchecking a column costs one click, while noticing a missing one costs reading the whole database again.
+
+WHAT TO DROP
+- An identifier, which on a QUALITATIVE column shows as "n_unique" at or near "n": every record carries its own value, so it is a number, a name or a code rather than something that can be analysed. This test is for qualitative columns only and never applies to a numeric one.
+- A free-text note: many distinct values, almost no repetition, and a label that says as much.
+- A field about the data COLLECTION rather than about the subjects, when no objective mentions it.
+- A column with nothing left in it: "n_missing" close to "n" leaves nothing to analyse.
+
+HOW TO ANSWER
+- Return ONLY the columns you would drop. A column you do not name is kept, and keeping is the common case: naming them all back would spend most of the answer saying nothing.
+- Each one as its "col_hash", copied exactly, and one short "reason".
+- Write the reason for the RESEARCHER, in the language named by "lang". It is shown beside the column in a list they are about to review, so it says what the column is — never how you decided. Never name a field of this payload, and never quote a "col_hash".
+- Never return a "col_hash" that was not given to you, and never invent a column.
+- No markdown, no commentary. The list is the whole answer.`;
+
+/**
+ * Blocks — how the kept variables group into tables.
+ *
+ * The hard half. Every other context in this bench corrects or describes something that already
+ * exists; this one decides what will exist, and the only thing anchoring it is the objectives.
+ *
+ * Two rules here exist because of what the STAT-Z core does and would be wrong in the R pipeline
+ * this feature is modelled on:
+ *
+ * - **Mixing types in one block is allowed**, and has to be said. In R a block may not hold a numeric
+ *   and a factor predictor; the factory segregates them. Profile A runs each predictor on its own
+ *   terms and Profile C picks the test per (predictor, response) pair, so the restriction does not
+ *   exist here — but a model that has seen the R idiom will segregate out of habit.
+ * - **A list CAN be a response** (q x l and n x l are real cells). R forbids it. What is NOT
+ *   allowed is a list response with a list predictor, and that is enforced in the normaliser rather
+ *   than here: l x l needs subset_items on both sides, which this feature never collects.
+ */
+const BLOCKS_INVARIANTS = `You organise the variables of a research database into the BLOCKS a report is built from, following what the study says it is about.
+
+Each block becomes one table. There are two kinds:
+- A DESCRIPTIVE block presents a set of variables side by side, with no comparison. It characterises the subjects.
+- An INFERENTIAL block tests each of its variables against ONE other variable, the response. It answers whether things are related.
+
+You are given the study's objectives, the language to write titles in, and every variable with its "label", its "type" (q qualitative, n numeric, l list), the counts "n"/"n_missing"/"n_unique", and either its most frequent "levels" with their counts or, for a numeric variable, its "stats".
+
+HOW TO BUILD BLOCKS
+- Follow the objectives. Every objective should be answerable from the blocks you return, and a block that answers no objective does not belong in them.
+- Group by THEME, the way a report's sections run: who the subjects are, what was measured in them, what happened to them.
+- Variables of different types belong together freely. One block may hold qualitative, numeric and list variables at once; each is handled on its own terms.
+- A variable may appear in more than one block. Described in one and tested in another is the ordinary case, not a duplicate.
+- Descriptive blocks first, inferential blocks after.
+
+CHOOSING A RESPONSE
+- An inferential block has exactly one response: the single variable that every other variable in the block is tested against. It is the axis the block is organised around, and NOT what a study would call its outcome.
+- Which side is the response follows the shape of the objective. An objective that compares one measurement ACROSS groups makes the groups the response and the measurement a predictor. An objective that relates several factors TO one thing makes that one thing the response, whether it is qualitative or numeric.
+- Getting this backwards yields the same statistics under a title that claims the opposite, so read the objective for which side is being held fixed.
+- A response has to VARY. Read its "levels": one value carrying nearly every record cannot be related to anything, however central it sounds to the study.
+- Never use a variable with a single level, on either side.
+
+TITLES
+- Write every title in the language named by "lang", as a section heading of a report.
+- A descriptive block's title names its theme. An inferential block's title names both sides of the question.
+- Unique across blocks, and never numbered: the report numbers its own tables.
+
+WHAT NEVER TO WRITE
+- Never return a "col_hash" that was not given to you, and never invent a variable.
+- Never rename a variable. The labels are the researcher's.
+- Never put a block's response among its own predictors.
+- No markdown, no commentary, no explanation of your choices. The list is the whole answer.`;
+
+/**
+ * Only the drops, which is the shape every other context in this bench already answers in.
+ *
+ * The first version returned every column with a `keep` boolean. Measured, that spent 135 output
+ * tokens on nine columns to carry two decisions, and the ratio grows with the database: at 120
+ * columns it is roughly sevenfold, on the side of the bill that costs five times the input.
+ *
+ * What it gives up, and why that is acceptable: silence now means "kept", so an answer that dropped
+ * nothing is indistinguishable from one the model never really read. Keeping is the SAFE default —
+ * the prompt itself says an unnecessary column costs one click — and the researcher reviews a
+ * checkbox list either way. A wrong keep is visible to them; a wrong drop would not have been.
+ */
+const TriageSchema = z.object({
+  drop: z.array(z.object({
+    col_hash: z.string().describe('Copied exactly from the payload.'),
+    reason: z.string().describe('What the column is, in one short phrase, for the researcher to read.')
+  })).describe('Only the columns that do not belong to this study.')
+});
+
+const BlocksSchema = z.object({
+  blocks: z.array(z.object({
+    kind: z.enum(['describe', 'relate']).describe('describe = no response; relate = one response.'),
+    title: z.string().describe('The table heading, in the payload language.'),
+    predictors: z.array(z.string()).describe('col_hash of each variable in the block.'),
+    response: z.string().describe('col_hash of the response. Empty string for a descriptive block.')
+  })).describe('Descriptive blocks first, inferential after.')
+});
+
+/**
+ * Studies, not databases: a fixture here is a database AND what the researcher said they wanted.
+ *
+ * Drawn from real objectives, because the failure this context is most likely to have is answering a
+ * study nobody proposed, and only a real objective can catch that. The four differ on the axis that
+ * matters — how much the objectives constrain the answer — from one naming its comparison outright
+ * to one that names nothing at all.
+ *
+ * No label here appears in the text of any rule. That discipline has now been paid for twice, in the
+ * labels context and again in the values one.
+ */
+const planCol = (col_hash, col_label, col_type, raw_values, col_sep = '') => ({
+  col_hash, col_name: col_hash, col_label, col_type, col_sep, col_del: false,
+  col_values: { col_compact: false, labels: null, codes: null, raw_values },
+  meta: { replacements: [], processing: {} }
+});
+// rep() ja existe, declarado com as fixtures de valores.
+const spread = (pairs) => pairs.flatMap(([value, n]) => rep(value, n));
+const numbers = (from, to, n) => Array.from({ length: n }, (_, i) => String(from + Math.round((to - from) * i / (n - 1))));
+
+const PLAN_CASES = {
+  // An objective that names its comparison outright. The response is there to be found.
+  qol: {
+    lang: 'pt_br',
+    context: {
+      title: 'Qualidade de vida na nefrite lupica pediatrica',
+      objectives: 'Descrever as caracteristicas sociodemograficas e clinicas dos pacientes. '
+        + 'Classificar os pacientes quanto ao estagio da nefrite. '
+        + 'Comparar os escores de qualidade de vida entre os diferentes estagios da nefrite.'
+    },
+    db: { columns: [
+      planCol('c1', 'Registro do paciente', 'q', Array.from({ length: 60 }, (_, i) => 'R' + i)),
+      planCol('c2', 'Idade', 'n', numbers(6, 17, 60)),
+      planCol('c3', 'Sexo', 'q', spread([['Feminino', 44], ['Masculino', 16]])),
+      planCol('c4', 'Escolaridade materna', 'q', spread([['Fundamental', 25], ['Medio', 24], ['Superior', 11]])),
+      planCol('c5', 'Estagio da nefrite', 'q', spread([['II', 14], ['III', 19], ['IV', 20], ['V', 7]])),
+      planCol('c6', 'Medicamentos em uso', 'l', spread([['corticoide;imunossupressor', 30], ['corticoide', 22], ['imunossupressor', 8]]), ';'),
+      planCol('c7', 'Escore de qualidade de vida', 'n', numbers(28, 97, 60)),
+      planCol('c8', 'Proteinuria', 'n', numbers(0, 8, 60)),
+      planCol('c9', 'Observacoes do prontuario', 'q', Array.from({ length: 60 }, (_, i) => 'anotacao livre ' + i))
+    ] },
+    kept: ['c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8']
+  },
+
+  // A cohort with an outcome. Several objectives, and one variable that cannot be a response however
+  // much it sounds like one: the levels say 58 of 60 records share a value.
+  cohort: {
+    lang: 'pt_br',
+    context: {
+      title: 'Insuficiencia cardiaca descompensada em unidade coronariana',
+      objectives: 'Caracterizar o perfil demografico e clinico dos pacientes, incluindo comorbidades '
+        + 'e etiologia. Descrever os achados laboratoriais na admissao. '
+        + 'Avaliar o suporte terapeutico e sua relacao com os desfechos clinicos, incluindo tempo de '
+        + 'internacao, necessidade de terapia intensiva e mortalidade.'
+    },
+    db: { columns: [
+      planCol('d1', 'Codigo de internacao', 'q', Array.from({ length: 60 }, (_, i) => 'INT' + i)),
+      planCol('d2', 'Idade', 'n', numbers(31, 92, 60)),
+      planCol('d3', 'Sexo', 'q', spread([['Masculino', 37], ['Feminino', 23]])),
+      planCol('d4', 'Etiologia', 'q', spread([['Isquemica', 26], ['Hipertensiva', 18], ['Chagasica', 10], ['Valvar', 6]])),
+      planCol('d5', 'Comorbidades', 'l', spread([['hipertensao;diabetes', 24], ['hipertensao', 20], ['diabetes;doenca renal', 16]]), ';'),
+      planCol('d6', 'Fracao de ejecao', 'n', numbers(18, 62, 60)),
+      planCol('d7', 'Sodio na admissao', 'n', numbers(126, 145, 60)),
+      planCol('d8', 'Tempo de internacao', 'n', numbers(2, 41, 60)),
+      planCol('d9', 'Necessidade de terapia intensiva', 'q', spread([['Sim', 22], ['Nao', 38]])),
+      planCol('d10', 'Obito', 'q', spread([['Nao', 49], ['Sim', 11]])),
+      // Reads like an outcome and cannot be one: 58 of 60 share a level.
+      planCol('d11', 'Alta hospitalar concedida', 'q', spread([['Sim', 58], ['Nao', 2]]))
+    ] },
+    kept: ['d2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8', 'd9', 'd10', 'd11']
+  },
+
+  // The objective the user is warned against writing. Kept because it is what a vague brief does to
+  // the answer, and because the UI's hint is only worth its space if this case is worse than the rest.
+  vague: {
+    lang: 'pt_br',
+    context: {
+      title: 'Perfil dos pacientes atendidos',
+      objectives: 'Avaliar as relacoes entre todas as variaveis do banco de dados.'
+    },
+    db: { columns: [
+      planCol('v1', 'Idade', 'n', numbers(18, 80, 40)),
+      planCol('v2', 'Sexo', 'q', spread([['Feminino', 21], ['Masculino', 19]])),
+      planCol('v3', 'Escolaridade', 'q', spread([['Fundamental', 15], ['Medio', 17], ['Superior', 8]])),
+      planCol('v4', 'Desfecho', 'q', spread([['Alta', 28], ['Transferencia', 8], ['Obito', 4]]))
+    ] },
+    kept: ['v1', 'v2', 'v3', 'v4']
+  },
+
+  // No objectives at all. Earns the one conditional rule the blocks context has, and the answer must
+  // be descriptive-only: with nothing stated, there is nothing a relationship would be for.
+  titleonly: {
+    lang: 'pt_br',
+    context: { title: 'Manifestacoes osteoarticulares na hanseniase' },
+    db: { columns: [
+      planCol('t1', 'Idade', 'n', numbers(21, 74, 30)),
+      planCol('t2', 'Forma clinica', 'q', spread([['Dimorfa', 13], ['Virchowiana', 10], ['Tuberculoide', 7]])),
+      planCol('t3', 'Manifestacao articular', 'l', spread([['artralgia;artrite', 12], ['artralgia', 13], ['artrite', 5]]), ';')
+    ] },
+    kept: ['t1', 't2', 't3']
+  }
+};
+
+const TRIAGE_CTX = {
+  prompts: [['TRIAGEM', TRIAGE_INVARIANTS]],
+  system: () => TRIAGE_INVARIANTS,
+  schema: () => TriageSchema,
+  message: (payload) => buildTriageMessage(payload),
+  read: (parsed, payload) => {
+    const dropped = parsed.drop ?? [];
+    const known = new Map((payload.columns ?? []).map((c) => [c.col_hash, c]));
+    const byHash = new Set(dropped.map((d) => d.col_hash));
+    const lines = dropped.map((d) => '  [ ] '
+      + (known.has(d.col_hash) ? known.get(d.col_hash).label : '(HASH DESCONHECIDO ' + d.col_hash + ')')
+      + '   ' + JSON.stringify(d.reason ?? ''));
+    // What survived is the answer too, and printing it is what makes a wrong KEEP visible: with a
+    // drops-only shape, a column the model never considered looks exactly like one it approved.
+    const kept = (payload.columns ?? []).filter((c) => !byHash.has(c.col_hash));
+    for (const c of kept) lines.push('  [x] ' + c.label);
+    return lines.join('\n');
+  },
+  count: (parsed, payload) => {
+    const dropped = (parsed.drop ?? []).length;
+    return dropped + ' de ' + (payload?.columns ?? []).length + ' descartadas';
+  },
+  estimate: (payload) => '~' + (est(TRIAGE_INVARIANTS) + est(buildTriageMessage(payload))) + ' tok'
+};
+
+const BLOCKS_CTX = {
+  prompts: [['BLOCOS', BLOCKS_INVARIANTS]],
+  system: () => BLOCKS_INVARIANTS,
+  schema: () => BlocksSchema,
+  message: (payload) => buildBlocksMessage(payload),
+  read: (parsed, payload) => {
+    const blocks = parsed.blocks ?? [];
+    const known = new Map((payload.columns ?? []).map((c) => [c.col_hash, c]));
+    const name = (hash) => (known.has(hash) ? known.get(hash).label : '(INEXISTENTE ' + hash + ')');
+    const used = new Set();
+    const lines = [];
+    for (const block of blocks) {
+      const kind = block.kind === 'relate' ? 'INFERENCIAL' : 'descritivo';
+      lines.push('  [' + kind + ']  ' + JSON.stringify(block.title));
+      if (block.kind === 'relate') {
+        lines.push('      resposta: ' + (block.response ? name(block.response) : '(FALTANDO)'));
+        if (block.response) used.add(block.response);
+      } else if (block.response) {
+        lines.push('      (RESPOSTA NUM BLOCO DESCRITIVO: ' + name(block.response) + ')');
+      }
+      for (const hash of block.predictors ?? []) { used.add(hash); lines.push('      - ' + name(hash)); }
+    }
+    const idle = (payload.columns ?? []).filter((c) => !used.has(c.col_hash));
+    lines.push('  (' + idle.length + ' variavel(is) em bloco nenhum'
+      + (idle.length ? ': ' + idle.map((c) => c.label).join(', ') : '') + ')');
+    return lines.join('\n');
+  },
+  count: (parsed) => {
+    const blocks = parsed.blocks ?? [];
+    return blocks.length + ' blocos ('
+      + blocks.filter((b) => b.kind === 'relate').length + ' inferenciais)';
+  },
+  estimate: (payload) => '~' + (est(BLOCKS_INVARIANTS) + est(buildBlocksMessage(payload))) + ' tok'
+};
+
+const CTX = triageMode
+  ? TRIAGE_CTX
+  : blocksMode
+    ? BLOCKS_CTX
+    : valuesMode
   ? {
     prompts: [['VALORES', VALUES_INVARIANTS]],
     system: () => VALUES_INVARIANTS,
@@ -786,7 +1072,7 @@ async function describeOnce(client, model, payload, action) {
     return { ms, refused: true, text: '', usage: response.usage };
   }
   const parsed = response.parsed_output ?? {};
-  return { ms, refused: false, text: CTX.read(parsed, payload), count: CTX.count(parsed), usage: response.usage };
+  return { ms, refused: false, text: CTX.read(parsed, payload), count: CTX.count(parsed, payload), usage: response.usage };
 }
 
 const cost = (usage, cfg) =>
@@ -808,8 +1094,25 @@ async function main() {
   // Labels are measured over DATABASES, not analyses, so they bring their own cases. Reusing the
   // 30 above would have meant inventing a database per analysis — fixtures written for the test
   // rather than for the thing being tested.
-  const keys = (labelsMode || valuesMode) ? [] : (only ?? Object.keys(CASES)).filter((k) => CASES[k]);
-  const jobs = valuesMode
+  const keys = (labelsMode || valuesMode || planMode) ? [] : (only ?? Object.keys(CASES)).filter((k) => CASES[k]);
+  const jobs = planMode
+    ? (only ?? Object.keys(PLAN_CASES)).filter((k) => PLAN_CASES[k]).map((key) => {
+      const testCase = PLAN_CASES[key];
+      return {
+        key,
+        // The study is the axis here, where the other contexts vary by language or by action.
+        lang: testCase.context.title,
+        payload: triageMode
+          ? planPayloads.buildTriagePayload(testCase.db, { context: testCase.context, lang: testCase.lang })
+          // The blocks call sees only what triage kept. Fixed per fixture rather than taken from a
+          // triage RUN, so a defect in the blocks prompt is never a triage defect wearing a disguise,
+          // and so the two can be measured in either order.
+          : planPayloads.buildBlocksPayload(testCase.db, testCase.kept, {
+            context: testCase.context, lang: testCase.lang
+          })
+      };
+    })
+    : valuesMode
     ? (only ?? Object.keys(VALUE_CASES)).filter((k) => VALUE_CASES[k]).map((key) => ({
       key,
       // The action is the axis here, where the other contexts vary by language. Printed in its
@@ -841,7 +1144,7 @@ async function main() {
   // was given, which meant the only way to re-measure a language defect was to pay for the whole
   // suite — and a language defect is exactly the kind you want to re-measure on its own, several
   // times over.
-  for (const lang of (labelsMode || valuesMode) ? [] : LANG_CASES) {
+  for (const lang of (labelsMode || valuesMode || planMode) ? [] : LANG_CASES) {
     const key = 'n_by_q@' + lang;
     if (only && !only.includes(key)) continue;
     const out = run([[cols.score, 'Escore']], [[cols.sex, 'Sexo']], { lang });
@@ -874,6 +1177,14 @@ async function main() {
       console.log('--- variaveis ---');
       for (const v of job.payload.variables ?? []) {
         console.log('  ' + (v.predictor ?? '(sem preditora)') + (v.response ? '  x  ' + v.response : ''));
+      }
+    } else if (planMode) {
+      console.log('--- estudo ---');
+      console.log('  ' + (job.payload.context?.objectives ?? '(sem objetivos declarados)'));
+      console.log('--- colunas ---');
+      for (const c of job.payload.columns ?? []) {
+        console.log('  ' + c.type + '  ' + String(c.label).padEnd(34)
+          + 'n=' + c.n + '  faltantes=' + c.n_missing + '  distintos=' + c.n_unique);
       }
     } else if (valuesMode) {
       // Nothing to echo. The values are in the payload printed above, and the answer below prints

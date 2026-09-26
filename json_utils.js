@@ -7,6 +7,7 @@ import report from './json/report.js';
 import docxWriter from './json/docx.js';
 import describe from './json/describe.js';
 import standardize from './json/standardize.js';
+import plan from './json/plan.js';
 import snapshots from './json/snapshots.js';
 import i18n from './i18n/index.js';
 
@@ -19,6 +20,7 @@ const ns = {
   ...docxWriter,
   ...describe,
   ...standardize,
+  ...plan,
   ...snapshots,
   ...i18n
 };
