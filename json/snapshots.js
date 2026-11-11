@@ -2,7 +2,7 @@
 // Reactive-update primitives: content hashes for columns/variants + Element snapshots
 // consumed by the Bubble UI's Do-when to detect data changes without a coordinator.
 //
-// Spec: dev-docs/REACTIVE_RESULT_JSON_UPDATE.md (user-side extension of the same idea).
+// Spec: dev-docs/REACTIVE_SNAPSHOTS.md (user-side extension of the same idea).
 //
 // Design note: this module intentionally does NOT import driver.js — parseColumns +
 // applyColumnMappings both auto-invoke refreshDatabaseHashes from driver's side, which

@@ -792,6 +792,99 @@ test("buildCrosstab: an n axis with zero complete cases → null (no levels to n
   assert.equal(exporters.buildCrosstab(db, "h_v", "", "h_o", ""), null);
 });
 
+// addNA — R's xtabs(addNA = TRUE)
+
+test("buildCrosstab: without addNA there is no NA category, but nMissing is still reported", () => {
+  const ct = exporters.buildCrosstab(xtabDb(), "h_faixa", "", "h_sexo", "");
+  assert.equal(ct.naLabel, null);
+  assert.equal(ct.row.hasNA, false);
+  assert.equal(ct.col.hasNA, false);
+  assert.equal(ct.row.nMissing, 1, "faixa is missing in record 8");
+  assert.equal(ct.col.nMissing, 1, "sexo is missing in record 7");
+  assert.equal(ct.counts.length, ct.row.levels.length);
+});
+
+test("buildCrosstab: addNA keeps every record and adds a last NA row and column", () => {
+  const ct = exporters.buildCrosstab(xtabDb(), "h_faixa", "", "h_sexo", "", { addNA: true });
+  assert.deepEqual(ct.row.levels, ["18-30", "31-50", "51+"], "levels never include the NA category");
+  assert.deepEqual(ct.col.levels, ["F", "M"]);
+  assert.equal(ct.row.hasNA, true);
+  assert.equal(ct.col.hasNA, true);
+  // Same cells as the complete-case table, plus record 7 (18-30, sexo missing) and record 8
+  // (faixa missing, F).
+  assert.deepEqual(ct.counts, [[0, 2, 1], [2, 0, 0], [1, 1, 0], [1, 0, 0]]);
+  assert.equal(ct.nCompared, 8);
+  assert.equal(ct.nExcluded, 0);
+  assert.equal(sumCells(ct), ct.nRows, "no l axis → every record in exactly one cell");
+});
+
+test("buildCrosstab: addNA adds the category only to an axis that has a missing record", () => {
+  const ct = exporters.buildCrosstab(xtabDb(), "h_idade", "", "h_sexo", "", { addNA: true });
+  assert.equal(ct.row.hasNA, false, "idade has no missing value: no empty NA row (ifany = TRUE)");
+  assert.equal(ct.col.hasNA, true);
+  assert.equal(ct.counts.length, ct.row.levels.length);
+  assert.equal(ct.counts[0].length, ct.col.levels.length + 1);
+});
+
+test("buildCrosstab: addNA counts a record missing on both sides in the NA × NA cell", () => {
+  const db = makeDb([rawCol("a", [null, "x", null]), rawCol("b", [null, "y", "z"])]);
+  const ct = exporters.buildCrosstab(db, "h_a", "", "h_b", "", { addNA: true });
+  const last = (arr) => arr[arr.length - 1];
+  assert.equal(last(last(ct.counts)), 1, "record 1");
+  assert.equal(last(ct.counts)[ct.col.levels.indexOf("z")], 1, "record 3: a missing, b = z");
+});
+
+test("buildCrosstab: addNA turns an axis with no observed level into a single NA category", () => {
+  // Without addNA there are no levels to name and the result is null; with it, the table shows
+  // that the pair is never observed together, which is the point of looking.
+  const db = makeDb([rawCol("v", ["1", "2", null], { col_type: "n" }), rawCol("o", [null, null, null])]);
+  assert.equal(exporters.buildCrosstab(db, "h_v", "", "h_o", ""), null);
+  const ct = exporters.buildCrosstab(db, "h_v", "", "h_o", "", { addNA: true });
+  assert.deepEqual(ct.col.levels, []);
+  assert.equal(ct.col.hasNA, true);
+  assert.deepEqual(ct.counts, [[1], [1], [1]], "rows 1, 2 and NA, each in the single NA column");
+});
+
+test("buildCrosstab: maxLevels never drops the NA category", () => {
+  const db = makeDb([rawCol("g", ["a", "a", "b", null]), rawCol("o", ["x", "x", "x", "x"])]);
+  const ct = exporters.buildCrosstab(db, "h_g", "", "h_o", "", { addNA: true, maxLevels: 1 });
+  assert.deepEqual(ct.row.levels, ["a"]);
+  assert.equal(ct.row.hasNA, true);
+  assert.deepEqual(ct.counts, [[2], [1]], "b is capped away; the missing record is still counted");
+});
+
+test("buildCrosstab: addNA counts a missing l value once, in the NA row", () => {
+  const db = makeDb([rawCol("it", ["a;b", ";", ""], { col_type: "l", col_sep: ";" }), rawCol("o", ["x", "x", "x"])]);
+  const ct = exporters.buildCrosstab(db, "h_it", "", "h_o", "", { addNA: true });
+  assert.deepEqual(ct.row.levels, ["a", "b"]);
+  assert.equal(ct.counts[ct.row.levels.length][0], 2, "separator-only and empty are both missing");
+});
+
+test("buildCrosstab: NA label comes from i18n for lang, or from missingLabel", () => {
+  const pt = exporters.buildCrosstab(xtabDb(), "h_faixa", "", "h_sexo", "", { addNA: true, lang: "pt" });
+  assert.equal(pt.naLabel, translate("table.missing", "pt"));
+  const en = exporters.buildCrosstab(xtabDb(), "h_faixa", "", "h_sexo", "", { addNA: true, lang: "en" });
+  assert.equal(en.naLabel, translate("table.missing", "en"));
+  assert.notEqual(pt.naLabel, en.naLabel);
+  const custom = exporters.buildCrosstab(xtabDb(), "h_faixa", "", "h_sexo", "", { addNA: true, missingLabel: "NA" });
+  assert.equal(custom.naLabel, "NA");
+  const blank = exporters.buildCrosstab(xtabDb(), "h_faixa", "", "h_sexo", "", { addNA: true, missingLabel: "  ", lang: "en" });
+  assert.equal(blank.naLabel, translate("table.missing", "en"), "a blank label falls back to i18n");
+});
+
+test("exportCrosstabAsHTML: addNA renders the NA category last on both axes, escaped", () => {
+  const html = exporters.exportCrosstabAsHTML(xtabDb(), "h_faixa", "", "h_sexo", "", { addNA: true, missingLabel: "<NA>", includeStyles: false });
+  const heads = headersOf(html);
+  const fAt = heads.indexOf("F");
+  assert.deepEqual(heads.slice(fAt, fAt + 3), ["F", "M", "&lt;NA&gt;"], "NA is the last column header");
+  assert.deepEqual(heads.slice(-4), ["18-30", "31-50", "51+", "&lt;NA&gt;"], "NA is the last row header");
+  assert.equal((html.match(/class="statz-xtab-na"/g) || []).length, 2, "one header per axis");
+  assert.ok(html.includes('colspan="3"'), "the column variable spans its levels plus NA");
+  assert.ok(!html.includes("<NA>"), "label escaped");
+  const off = exporters.exportCrosstabAsHTML(xtabDb(), "h_faixa", "", "h_sexo", "", { includeStyles: false });
+  assert.equal(off.includes("statz-xtab-na"), false);
+});
+
 test("exportCrosstabAsHTML: unusable payload returns ''", () => {
   assert.equal(exporters.exportCrosstabAsHTML(null, "h_sexo", "", "h_faixa", ""), "");
   assert.equal(exporters.exportCrosstabAsHTML(xtabDb(), "nope", "", "h_faixa", ""), "");

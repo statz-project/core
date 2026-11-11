@@ -1,6 +1,6 @@
 ﻿// @ts-check
 import { formatNumberLocale, formatPValue, PVALUE_DECIMALS, PVALUE_THRESHOLD } from './_env.js';
-import { normalizeLanguage, translate } from '../i18n/index.js';
+import { normalizeLanguage, translate, getDefaultMissingLabel } from '../i18n/index.js';
 import factors from './factors.js';
 import variants from './variants.js';
 
@@ -1116,8 +1116,11 @@ const capLevels = (levels, freq, maxLevels) => {
  *   one when a blank/stale/out-of-range index fell back to the base column.
  * @property {string} label Unescaped; the renderer escapes on emit.
  * @property {'q'|'n'|'l'} colType
- * @property {string[]} levels Post-cap, in canonical order.
+ * @property {string[]} levels Post-cap, in canonical order. Never includes the missing category.
  * @property {number} nLevelsTotal Pre-cap count. `levels.length < nLevelsTotal` ⇒ truncated.
+ * @property {boolean} hasNA True when `addNA` is on AND this axis has a missing record: the matrix
+ *   then carries one extra, LAST row (row axis) or column (col axis) for those records.
+ * @property {number} nMissing Records missing on this axis, out of `nRows`, whatever `addNA` says.
  */
 
 /**
@@ -1127,10 +1130,13 @@ const capLevels = (levels, freq, maxLevels) => {
  * @property {CrosstabAxis} row
  * @property {CrosstabAxis} col
  * @property {number[][]} counts `counts[rowLevel][colLevel]`. Cells only — no margins; sum them if
- *   you need totals.
+ *   you need totals. An axis with `hasNA` adds one last index, `levels.length`, for its missing
+ *   category, so the indexes of the real levels are the same with or without `addNA`.
+ * @property {string|null} naLabel Label of the missing category; null when `addNA` is off.
  * @property {number} nRows Longest of the two value arrays.
- * @property {number} nCompared Records with BOTH sides present. `nCompared + nExcluded === nRows`.
- * @property {number} nExcluded Records dropped for missingness on either side.
+ * @property {number} nCompared Records counted in the matrix: both sides present, or every record
+ *   when `addNA` is on. `nCompared + nExcluded === nRows`.
+ * @property {number} nExcluded Records dropped for missingness on either side; 0 when `addNA` is on.
  * @property {boolean} isMultiResponse True when either axis is `'l'`: a record is then counted in
  *   every cell its items reach, so the cells sum to more than `nCompared`.
  */
@@ -1156,25 +1162,32 @@ const capLevels = (levels, freq, maxLevels) => {
  *  - `l` — split into items, alphabetical, OBSERVED items only (an `l` vocabulary's label order is
  *    import first-appearance order, i.e. arbitrary; `summarize_l` also reports observed items only).
  *
- * Records are compared COMPLETE-CASE: a record whose value is missing on either axis is dropped
- * from every cell and counted in `nExcluded`. `l` axes count presence only, which makes `l × l` a
- * single co-occurrence matrix — so unlike `summarize_l_l` this needs no `subset_items` constraint.
+ * By default records are compared COMPLETE-CASE: a record whose value is missing on either axis is
+ * dropped from every cell and counted in `nExcluded`. `addNA: true` is R's `xtabs(addNA = TRUE)`:
+ * nothing is dropped, and each axis that HAS a missing record gets one extra, last category for
+ * them (`addNA(x, ifany = TRUE)`), so a record missing on both sides lands in the NA × NA cell.
+ * The NA category is never capped by `maxLevels` and never competes for a slot with real levels.
+ * Its label is `options.missingLabel`, or the i18n default (`table.missing`) for `lang`.
+ *
+ * `l` axes count presence only, which makes `l × l` a single co-occurrence matrix — so unlike
+ * `summarize_l_l` this needs no `subset_items` constraint. A missing `l` value counts once, in NA.
  *
  * @param {{ columns?: Array<Record<string, any>> }} db
  * @param {string} rowHash `col_hash` of the row variable.
  * @param {number|string|null|undefined} rowVarIndex Variant index, or blank for the base column.
  * @param {string} colHash `col_hash` of the column variable.
  * @param {number|string|null|undefined} colVarIndex Variant index, or blank for the base column.
- * @param {{ title?: string, lang?: string, applyProcessing?: boolean, maxLevels?: number }=} options
+ * @param {{ title?: string, lang?: string, applyProcessing?: boolean, maxLevels?: number, addNA?: boolean, missingLabel?: string }=} options
  *   `maxLevels` defaults to 100 per axis; pass **`0`** to keep every level.
  * @returns {Crosstab|null} Null when the payload is unusable: no `db.columns`, either hash unknown,
- *   or either axis yielding zero levels.
+ *   or either axis yielding zero levels (and, with `addNA`, no missing record either).
  */
 ns.buildCrosstab = function (db, rowHash, rowVarIndex, colHash, colVarIndex, options = {}) {
   if (!db || !Array.isArray(db.columns) || db.columns.length === 0) return null;
   const lang = normalizeLanguage(options.lang);
   const title = typeof options.title === 'string' && options.title.trim() !== '' ? options.title : null;
   const maxLevels = parseMaxOption(options.maxLevels, 100); // 0 = keep every level
+  const addNA = options.addNA === true;
   const resolveOpts = { applyProcessing: options.applyProcessing !== false };
 
   const rowVar = factors.resolveVariable(db, rowHash, rowVarIndex, resolveOpts);
@@ -1184,6 +1197,22 @@ ns.buildCrosstab = function (db, rowHash, rowVarIndex, colHash, colVarIndex, opt
   const rowValues = rowVar.values;
   const colValues = colVar.values;
   const nRows = Math.max(rowValues.length, colValues.length);
+
+  // Missingness per record and axis, decided once for both passes. Beyond a short column's end the
+  // value is undefined → missing, matching buildMissingMap's "padding counts as missing" so the
+  // two views agree.
+  const rowMissing = new Array(nRows);
+  const colMissing = new Array(nRows);
+  let nRowMissing = 0;
+  let nColMissing = 0;
+  for (let i = 0; i < nRows; i++) {
+    rowMissing[i] = factors.isMissingValue(rowValues[i], rowVar.colType, rowVar.colSep);
+    colMissing[i] = factors.isMissingValue(colValues[i], colVar.colType, colVar.colSep);
+    if (rowMissing[i]) nRowMissing++;
+    if (colMissing[i]) nColMissing++;
+  }
+  /** @param {number} i @returns {boolean} Whether record i stays out of the matrix. */
+  const isExcluded = (i) => !addNA && (rowMissing[i] || colMissing[i]);
 
   // Pass 1: complete-case filter + per-level RECORD frequencies (which the cap needs) + level
   // discovery. Deriving the observed keys here rather than via getIndividualItems keeps levels and
@@ -1196,16 +1225,13 @@ ns.buildCrosstab = function (db, rowHash, rowVarIndex, colHash, colVarIndex, opt
   let nCompared = 0;
   let nExcluded = 0;
   for (let i = 0; i < nRows; i++) {
-    // Beyond a short column's end the value is undefined → missing → excluded, matching
-    // buildMissingMap's "padding counts as missing" so the two views agree.
-    if (factors.isMissingValue(rowValues[i], rowVar.colType, rowVar.colSep)
-      || factors.isMissingValue(colValues[i], colVar.colType, colVar.colSep)) {
+    if (isExcluded(i)) {
       nExcluded++;
       continue;
     }
     nCompared++;
-    for (const key of crosstabKeys(rowValues[i], rowVar.colType, rowVar.colSep)) rowFreq.set(key, (rowFreq.get(key) ?? 0) + 1);
-    for (const key of crosstabKeys(colValues[i], colVar.colType, colVar.colSep)) colFreq.set(key, (colFreq.get(key) ?? 0) + 1);
+    if (!rowMissing[i]) for (const key of crosstabKeys(rowValues[i], rowVar.colType, rowVar.colSep)) rowFreq.set(key, (rowFreq.get(key) ?? 0) + 1);
+    if (!colMissing[i]) for (const key of crosstabKeys(colValues[i], colVar.colType, colVar.colSep)) colFreq.set(key, (colFreq.get(key) ?? 0) + 1);
   }
 
   /**
@@ -1232,35 +1258,51 @@ ns.buildCrosstab = function (db, rowHash, rowVarIndex, colHash, colVarIndex, opt
 
   const rowLevelsAll = orderLevels(rowVar, rowFreq);
   const colLevelsAll = orderLevels(colVar, colFreq);
-  if (rowLevelsAll.length === 0 || colLevelsAll.length === 0) return null;
+  // `ifany = TRUE`, like R: an axis with no missing record gets no empty NA category.
+  const rowHasNA = addNA && nRowMissing > 0;
+  const colHasNA = addNA && nColMissing > 0;
+  // An all-missing axis still has something to show with addNA: a single NA category.
+  if ((rowLevelsAll.length === 0 && !rowHasNA) || (colLevelsAll.length === 0 && !colHasNA)) return null;
   const rowLevels = capLevels(rowLevelsAll, rowFreq, maxLevels);
   const colLevels = capLevels(colLevelsAll, colFreq, maxLevels);
 
   const rowIdx = new Map(rowLevels.map((lvl, i) => [lvl, i]));
   const colIdx = new Map(colLevels.map((lvl, i) => [lvl, i]));
+  // The NA category is the last index on its axis, after every real level.
+  const rowNA = rowLevels.length;
+  const colNA = colLevels.length;
+
+  /**
+   * Matrix indexes record i reaches on one axis: the NA index when it is missing, otherwise its
+   * keys' indexes, minus the levels dropped by the cap.
+   * @param {boolean} missing @param {Map<string, number>} idx @param {number} naIndex
+   * @param {any} raw @param {{colType: 'q'|'n'|'l', colSep: string}} axis
+   * @returns {number[]}
+   */
+  const indexesOf = (missing, idx, naIndex, raw, axis) => (missing
+    ? [naIndex]
+    : crosstabKeys(raw, axis.colType, axis.colSep).map(key => idx.get(key)).filter(i => i !== undefined));
 
   // Pass 2: fill the matrix.
-  const counts = rowLevels.map(() => new Array(colLevels.length).fill(0));
+  const counts = Array.from({ length: rowLevels.length + (rowHasNA ? 1 : 0) },
+    () => new Array(colLevels.length + (colHasNA ? 1 : 0)).fill(0));
   for (let i = 0; i < nRows; i++) {
-    if (factors.isMissingValue(rowValues[i], rowVar.colType, rowVar.colSep)
-      || factors.isMissingValue(colValues[i], colVar.colType, colVar.colSep)) continue;
-    for (const a of crosstabKeys(rowValues[i], rowVar.colType, rowVar.colSep)) {
-      const ri = rowIdx.get(a);
-      if (ri === undefined) continue; // level dropped by the cap
-      for (const b of crosstabKeys(colValues[i], colVar.colType, colVar.colSep)) {
-        const ci = colIdx.get(b);
-        if (ci === undefined) continue;
-        counts[ri][ci]++;
-      }
-    }
+    if (isExcluded(i)) continue;
+    const ris = indexesOf(rowMissing[i], rowIdx, rowNA, rowValues[i], rowVar);
+    const cis = indexesOf(colMissing[i], colIdx, colNA, colValues[i], colVar);
+    for (const ri of ris) for (const ci of cis) counts[ri][ci]++;
   }
+
+  const customNA = typeof options.missingLabel === 'string' && options.missingLabel.trim() !== '';
+  const naLabel = addNA ? (customNA ? options.missingLabel : getDefaultMissingLabel(lang)) : null;
 
   return {
     title,
     lang,
-    row: { hash: rowHash, varIndex: rowVar.varIndex, label: rowVar.label, colType: rowVar.colType, levels: rowLevels, nLevelsTotal: rowLevelsAll.length },
-    col: { hash: colHash, varIndex: colVar.varIndex, label: colVar.label, colType: colVar.colType, levels: colLevels, nLevelsTotal: colLevelsAll.length },
+    row: { hash: rowHash, varIndex: rowVar.varIndex, label: rowVar.label, colType: rowVar.colType, levels: rowLevels, nLevelsTotal: rowLevelsAll.length, hasNA: rowHasNA, nMissing: nRowMissing },
+    col: { hash: colHash, varIndex: colVar.varIndex, label: colVar.label, colType: colVar.colType, levels: colLevels, nLevelsTotal: colLevelsAll.length, hasNA: colHasNA, nMissing: nColMissing },
     counts,
+    naLabel,
     nRows,
     nCompared,
     nExcluded,
@@ -1281,12 +1323,16 @@ ns.buildCrosstab = function (db, rowHash, rowVarIndex, colHash, colVarIndex, opt
  * like a 100-level variable. `nExcluded` (complete-case deletion) and `isMultiResponse` are
  * deliberately NOT rendered either — same reasoning, they live on `buildCrosstab`'s return.
  *
+ * With `addNA`, the missing category is the last row and/or column, its header in
+ * `th.statz-xtab-na` (italic in the bundled styles; add the rule to the page's own styles when
+ * `includeStyles` is false).
+ *
  * @param {{ columns?: Array<Record<string, any>> }} db
  * @param {string} rowHash
  * @param {number|string|null|undefined} rowVarIndex
  * @param {string} colHash
  * @param {number|string|null|undefined} colVarIndex
- * @param {{ title?: string, lang?: string, includeStyles?: boolean, includeTitles?: boolean, applyProcessing?: boolean, maxLevels?: number }=} options
+ * @param {{ title?: string, lang?: string, includeStyles?: boolean, includeTitles?: boolean, applyProcessing?: boolean, maxLevels?: number, addNA?: boolean, missingLabel?: string }=} options
  * @returns {string} Empty string for an unusable payload.
  */
 ns.exportCrosstabAsHTML = function (db, rowHash, rowVarIndex, colHash, colVarIndex, options = {}) {
@@ -1295,21 +1341,32 @@ ns.exportCrosstabAsHTML = function (db, rowHash, rowVarIndex, colHash, colVarInd
   const lang = ct.lang;
   const includeStyles = options.includeStyles !== false; // default true
   const includeTitles = options.includeTitles !== false; // default true
-  const nLevelCols = ct.col.levels.length;
-  const nCols = 1 + nLevelCols;
 
   /** @param {string} text */
   const titleAttr = (text) => (includeTitles ? ` title="${escapeAttr(text)}"` : '');
+
+  // Header cells per axis, in matrix order: the real levels, then the NA category if any.
+  /** @param {CrosstabAxis} axis @returns {Array<{text: string, isNA: boolean}>} */
+  const headersOf = (axis) => [
+    ...axis.levels.map(text => ({ text, isNA: false })),
+    ...(axis.hasNA ? [{ text: String(ct.naLabel ?? ''), isNA: true }] : [])
+  ];
+  const colHeaders = headersOf(ct.col);
+  const rowHeaders = headersOf(ct.row);
+  const nLevelCols = colHeaders.length;
+  const nCols = 1 + nLevelCols;
+  /** @param {boolean} isNA */
+  const naClass = (isNA) => (isNA ? ' class="statz-xtab-na"' : '');
 
   const headTop = `<tr><td class="statz-xtab-corner"></td>`
     + `<th class="statz-xtab-colvar" colspan="${nLevelCols}" scope="colgroup"${titleAttr(ct.col.label)}>${escapeHtml(ct.col.label)}</th>`
     + `</tr>`;
   const headBottom = `<tr><th class="statz-xtab-rowvar" scope="col"${titleAttr(ct.row.label)}>${escapeHtml(ct.row.label)}</th>`
-    + ct.col.levels.map(lvl => `<th scope="col"${titleAttr(lvl)}>${escapeHtml(lvl)}</th>`).join('')
+    + colHeaders.map(h => `<th scope="col"${naClass(h.isNA)}${titleAttr(h.text)}>${escapeHtml(h.text)}</th>`).join('')
     + `</tr>`;
 
-  const bodyRows = ct.row.levels.map((lvl, ri) => `<tr>`
-    + `<th scope="row"${titleAttr(lvl)}>${escapeHtml(lvl)}</th>`
+  const bodyRows = rowHeaders.map((h, ri) => `<tr>`
+    + `<th scope="row"${naClass(h.isNA)}${titleAttr(h.text)}>${escapeHtml(h.text)}</th>`
     + ct.counts[ri].map(count => `<td>${count}</td>`).join('')
     + `</tr>`).join('');
 
@@ -1344,6 +1401,8 @@ ns.exportCrosstabAsHTML = function (db, rowHash, rowVarIndex, colHash, colVarInd
 .statz-xtab tbody tr:hover{background:#d9d9d9;}
 /* Level labels can be long; cap and ellipsize — the full text lives in the title attribute. */
 .statz-xtab thead th,.statz-xtab tbody th[scope=row]{max-width:180px;overflow:hidden;text-overflow:ellipsis;}
+/* The missing category (addNA) is not a value of the variable: set it apart. */
+.statz-xtab th.statz-xtab-na{font-style:italic;}
 .statz-xtab td.statz-xtab-note{text-align:left;font-size:12px;color:#666;border:0;padding:8px 0 0;white-space:normal;}
 </style>
 <div class="statz-xtab-wrap">${tableHTML}</div>`;
