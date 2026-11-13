@@ -223,8 +223,9 @@ ns.computeElementSnapshot = function (predictors, responses, databases, analysis
   const resps = (Array.isArray(responses) ? responses : []).map(parseEntry).filter(Boolean);
   // Self-guard: an Element with no predictors AND no responses has no meaningful state
   // to snapshot. Returning {} keeps semantics clean (no ordering/options markers for
-  // something that has nothing to compare against) and mirrors the "no predictors"
-  // branch of Update_result_json which persists `Data_snapshots` as "" (empty string).
+  // something that has nothing to compare against). The empty branch of
+  // Update_result_json persists `Data_snapshots` as "{}" — JSON.stringify of this
+  // return — so the Bubble Do-when comparing the two settles instead of re-firing.
   // Profile A (predictors only) and Profile B (responses only) still emit full snapshots.
   if (preds.length === 0 && resps.length === 0) return {};
   const dbs = (databases && typeof databases === 'object') ? databases : {};
