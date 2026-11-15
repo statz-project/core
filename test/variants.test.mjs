@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import variants from "../json/variants.js";
 import factors from "../json/factors.js";
 import driver from "../json/driver.js";
+import snapshots from "../json/snapshots.js";
 import { parseFixture } from '../scripts/dev/load-fixture.mjs';
 
 const { parsed } = parseFixture();
@@ -1260,4 +1261,131 @@ test("transform output is trimmed to significant digits, never at the cost of a 
   const first = variants.createVariant(col, { transform: { fn: 'log10' } });
   const replay = variants.createVariant(col, first.meta.recipe);
   assert.deepEqual(replay.col_values, first.col_values, 'a replay is byte-identical');
+});
+
+// ---------------------------------------------------------------------------
+// replayAllVariants: variants follow edits made to their column's meta
+// ---------------------------------------------------------------------------
+
+function buildAgeDb() {
+  const ages = ['19', '50', '51', '45', '75', '71', '65', '24', '71', '22', '49', '74', '20', '31', '37', '34', '38', '66', '55'];
+  const col = factors.makeColumn(ages, { col_type: 'n', var_label: 'Idade', includeBaseVariant: true });
+  col.col_hash = 'h_age';
+  col.col_label = 'Idade';
+  col.col_name = 'idade';
+  col.col_vars.push(variants.createVariant(col, {
+    var_label: 'Faixa etária',
+    kind: 'cut_intervals',
+    sourceVarIndex: 0,
+    cut: { breaks: [19, 40, 50, 70, 100], includeLowest: true, right: true }
+  }));
+  col.col_vars.push(variants.createVariant(col, {
+    var_label: 'Faixa etária resumida',
+    kind: 'merge',
+    sourceVarIndex: 1,
+    merges: [
+      { label: 'Até 50', levels: ['[19, 40]', '(40, 50]'] },
+      { label: '> 50 anos', levels: ['(50, 70]', '(70, 100]'] }
+    ]
+  }));
+  const database = { columns: [col] };
+  snapshots.refreshDatabaseHashes(database);
+  return { database };
+}
+
+const countOf = (variant, value) =>
+  // NA decodes to null; count it under ''.
+  factors.decodeColumn(variant).filter((v) => (v ?? '') === value).length;
+
+test("replayAllVariants: a replacement on the column reaches its variant chain", () => {
+  const { database } = buildAgeDb();
+  const before = database.columns[0];
+  assert.equal(countOf(before.col_vars[1], '[19, 40]'), 8);
+  assert.equal(countOf(before.col_vars[2], 'Até 50'), 11);
+  const hashBefore = before.col_vars[2].var_content_hash;
+
+  // Popup_manage_database's values editor: 19 → 10 (recorded, applied lazily at read time).
+  database.columns[0] = factors.recordReplacements(before, ['19'], ['10']);
+  const { warnings } = driver.replayAllVariants(database);
+  assert.deepEqual(warnings, []);
+
+  const col = database.columns[0];
+  assert.equal(countOf(col.col_vars[1], '[19, 40]'), 7);
+  assert.equal(countOf(col.col_vars[1], ''), 1);
+  assert.equal(countOf(col.col_vars[2], 'Até 50'), 10);
+  assert.equal(countOf(col.col_vars[2], ''), 1);
+  // Labels survive the replay, and the hashes follow the new values.
+  assert.equal(col.col_vars[1].var_label, 'Faixa etária');
+  assert.equal(col.col_vars[2].var_label, 'Faixa etária resumida');
+  assert.notEqual(col.col_vars[2].var_content_hash, hashBefore);
+});
+
+test("replayAllVariants: an up-to-date database comes back identical", () => {
+  const { database } = buildAgeDb();
+  const before = JSON.stringify(database);
+  driver.replayAllVariants(database);
+  assert.equal(JSON.stringify(database), before);
+});
+
+test("replayAllVariants: a variant without recipe is kept, with a warning", () => {
+  const { database } = buildAgeDb();
+  delete database.columns[0].col_vars[1].meta.recipe;
+  const kept = database.columns[0].col_vars[1];
+  const { warnings } = driver.replayAllVariants(database);
+  assert.equal(database.columns[0].col_vars[1], kept);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Faixa etária/);
+});
+
+test("replayAllVariants: a variant's own replacements and processing carry over", () => {
+  const { database } = buildAgeDb();
+  const v2 = database.columns[0].col_vars[2];
+  v2.meta.replacements = [{ from: 'Até 50', to: 'Jovem' }];
+  v2.meta.processing = { sort_mode: 'alpha' };
+  driver.replayAllVariants(database);
+  const replayed = database.columns[0].col_vars[2];
+  assert.deepEqual(replayed.meta.replacements, [{ from: 'Até 50', to: 'Jovem' }]);
+  assert.deepEqual(replayed.meta.processing, { sort_mode: 'alpha' });
+});
+
+test("replayAllVariants: tolerates missing or variant-less columns", () => {
+  assert.deepEqual(driver.replayAllVariants(null), { warnings: [] });
+  const db = { columns: [factors.makeColumn(['a', 'b'], { col_type: 'q' })] };
+  assert.deepEqual(driver.replayAllVariants(db), { warnings: [] });
+});
+
+test("replaceVariantAt: downstream variants keep their own replacements and processing", () => {
+  const { database } = buildAgeDb();
+  const v2 = database.columns[0].col_vars[2];
+  v2.meta.replacements = [{ from: 'Até 50', to: 'Jovem' }];
+  v2.meta.processing = { sort_mode: 'alpha' };
+  const col = database.columns[0];
+  const newV1 = variants.createVariant(col, {
+    var_label: 'Faixa etária',
+    kind: 'cut_intervals',
+    sourceVarIndex: 0,
+    cut: { breaks: [10, 40, 50, 70, 100], includeLowest: true, right: true }
+  });
+  driver.replaceVariantAt(database, 'h_age', 1, newV1);
+  const replayed = database.columns[0].col_vars[2];
+  assert.deepEqual(replayed.meta.replacements, [{ from: 'Até 50', to: 'Jovem' }]);
+  assert.deepEqual(replayed.meta.processing, { sort_mode: 'alpha' });
+});
+
+test("removeVariantAt: surviving variants keep their own replacements and processing", () => {
+  const { database } = buildAgeDb();
+  const col = database.columns[0];
+  const v3 = variants.createVariant(col, {
+    var_label: 'Idade (texto)',
+    kind: 'search_replace',
+    sourceVarIndex: 0,
+    replacements: [{ from: '19', to: 'dezenove' }]
+  });
+  v3.meta.processing = { sort_mode: 'alpha' };
+  col.col_vars.push(v3);
+  // Removing v1 cascades v2 (sourced from v1); v3 is sourced from the column and survives.
+  driver.removeVariantAt(database, 'h_age', 1);
+  const survivor = database.columns[0].col_vars[1];
+  assert.equal(survivor.var_label, 'Idade (texto)');
+  assert.deepEqual(survivor.meta.processing, { sort_mode: 'alpha' });
 });

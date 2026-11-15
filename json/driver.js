@@ -122,6 +122,40 @@ ns.addVariant = function (database, colHash, newVariant) {
 };
 
 /**
+ * Rebuild one variant from its recipe against `column`'s current `col_vars` — the single replay
+ * step behind every cascade (`replaceVariantAt`, `removeVariantAt`, `replayAllVariants`,
+ * `applyColumnMappings`, `recodeColumn`).
+ *
+ * Variants model a pipeline, input → step → output → step → output, so a change upstream must
+ * reach every step after it. The recipe is the step; what is NOT part of it carries over as is:
+ *  - `var_label`;
+ *  - the variant's OWN `meta.replacements` and `meta.processing`, applied at read time on top of
+ *    the variant's values (factors.resolveVariable), exactly like a column's.
+ *
+ * Throws when the recipe fails against the new data, like `createVariant`; each caller decides
+ * whether to keep or drop the old variant.
+ *
+ * @param {any} column The column whose `col_vars` holds the already-replayed upstream variants.
+ * @param {any} oldVar The variant being rebuilt.
+ * @param {any} [recipe] Defaults to `oldVar.meta.recipe`; `removeVariantAt` passes a remapped copy.
+ * @returns {any} The rebuilt variant.
+ */
+function replayVariant(column, oldVar, recipe = oldVar?.meta?.recipe) {
+  const replayed = variants.createVariant(column, recipe);
+  if (oldVar?.var_label) replayed.var_label = oldVar.var_label;
+  const ownReplacements = oldVar?.meta?.replacements;
+  const ownProcessing = oldVar?.meta?.processing;
+  if (ownReplacements !== undefined || ownProcessing !== undefined) {
+    /** @type {any} */
+    const meta = { ...(replayed.meta || {}) };
+    if (ownReplacements !== undefined) meta.replacements = ownReplacements;
+    if (ownProcessing !== undefined) meta.processing = ownProcessing;
+    replayed.meta = meta;
+  }
+  return replayed;
+}
+
+/**
  * Replace a variant at `editIndex` in the specified column and re-replay every
  * downstream variant (`editIndex + 1` and beyond) against the updated chain.
  *
@@ -177,9 +211,7 @@ ns.replaceVariantAt = function (database, colHash, editIndex, newVariant) {
       return;
     }
     try {
-      const replayed = variants.createVariant(column, recipe);
-      if (oldVar.var_label) replayed.var_label = oldVar.var_label;
-      column.col_vars.push(replayed);
+      column.col_vars.push(replayVariant(column, oldVar, recipe));
     } catch (err) {
       column.col_vars.push(oldVar);
       warnings.push(`Variant "${label}" recipe failed against the updated chain (${err?.message || err}); kept previous data.`);
@@ -273,9 +305,7 @@ ns.removeVariantAt = function (database, colHash, removeIndex, options = {}) {
     }
     const adjustedRecipe = { ...recipe, sourceVarIndex: remappedSrc };
     try {
-      const replayed = variants.createVariant(column, adjustedRecipe);
-      if (oldVar.var_label) replayed.var_label = oldVar.var_label;
-      column.col_vars.push(replayed);
+      column.col_vars.push(replayVariant(column, oldVar, adjustedRecipe));
     } catch {
       column.col_vars.push(oldVar);
     }
@@ -306,6 +336,70 @@ ns.removeVariantAt = function (database, colHash, removeIndex, options = {}) {
     });
 
   snapshots.refreshColumnHashes(database, colHash);
+  return { warnings };
+};
+
+/**
+ * Re-derive every recipe-backed variant of every column from the column's CURRENT state, then
+ * refresh the content hashes of the whole database.
+ *
+ * Why it exists: a derived variant stores its own `col_values`, computed by `createVariant` from
+ * the source's RESOLVED values (meta.replacements + meta.processing applied) at the moment it was
+ * built. The column's own meta, in contrast, is applied lazily at read time. So an edit to the
+ * column's replacements, processing, type or raw values changes what the column reads as, but
+ * leaves every variant holding values derived from the old version: a replacement `19 → 10`
+ * must turn the `[19, 40]` observation of a binned variant into NA, and without a replay it does
+ * not. The hashes still change (the variant hash chains its upstream's), so the Elements re-run,
+ * on stale variant values.
+ *
+ * Call it once before persisting a database whose columns were edited (the save of
+ * Popup_manage_database). It is idempotent: replaying an up-to-date database yields the same
+ * variants and the same hashes.
+ *
+ * Replay rules (the per-variant step is `replayVariant`, shared with every other cascade):
+ *  - variants are replayed in index order, so a variant sourced from an earlier one
+ *    (`meta.recipe.sourceVarIndex`) reads the already-replayed version;
+ *  - `col_vars[0]` (the pointer to the column) is kept as is;
+ *  - a variant with no recipe, or whose recipe throws against the new data, is kept unchanged
+ *    and reported in `warnings`.
+ *
+ * Mutates `database` in place.
+ *
+ * @param {{columns?: Column[]}|null|undefined} database
+ * @returns {{warnings: string[]}}
+ */
+ns.replayAllVariants = function (database) {
+  /** @type {string[]} */
+  const warnings = [];
+  if (!database || !Array.isArray(database.columns)) return { warnings };
+
+  for (const column of database.columns) {
+    const oldVars = /** @type {any} */ (column)?.col_vars;
+    if (!Array.isArray(oldVars) || oldVars.length < 2) continue;
+    const columnLabel = /** @type {any} */ (column).col_label ?? /** @type {any} */ (column).col_name ?? 'unnamed';
+    // Rebuilt in place, one variant at a time, so createVariant resolves each source against
+    // the variants already replayed before it.
+    /** @type {any} */ (column).col_vars = oldVars.slice(0, 1);
+
+    for (let i = 1; i < oldVars.length; i++) {
+      const oldVar = oldVars[i];
+      const recipe = oldVar?.meta?.recipe;
+      const label = oldVar?.var_label ?? `index ${i}`;
+      if (!recipe) {
+        /** @type {any} */ (column).col_vars.push(oldVar);
+        warnings.push(`Variant "${label}" of "${columnLabel}" has no stored recipe; kept previous data — may be stale.`);
+        continue;
+      }
+      try {
+        /** @type {any} */ (column).col_vars.push(replayVariant(column, oldVar, recipe));
+      } catch (err) {
+        /** @type {any} */ (column).col_vars.push(oldVar);
+        warnings.push(`Variant "${label}" of "${columnLabel}" failed against the updated data (${/** @type {any} */ (err)?.message || err}); kept previous data.`);
+      }
+    }
+  }
+
+  snapshots.refreshDatabaseHashes(database);
   return { warnings };
 };
 
@@ -1056,11 +1150,7 @@ ns.applyColumnMappings = function (oldDb, newDb, mappingEntries) {
           const recipe = v?.meta?.recipe;
           if (recipe) {
             try {
-              const newVar = variants.createVariant(tempBase, recipe);
-              if (v?.var_label) {
-                newVar.var_label = v.var_label;
-              }
-              rebuilt.push(newVar);
+              rebuilt.push(replayVariant(tempBase, v, recipe));
               tempBase.col_vars = rebuilt;
             } catch {
               rebuilt.push(v);
@@ -1173,9 +1263,7 @@ ns.recodeColumn = function (column, changes = {}) {
         return;
       }
       try {
-        const newVar = variants.createVariant(scratchBase, recipe);
-        if (v?.var_label) newVar.var_label = v.var_label;
-        rebuiltVariants.push(newVar);
+        rebuiltVariants.push(replayVariant(scratchBase, v, recipe));
         scratchBase = { ...scratchBase, col_vars: rebuiltVariants };
       } catch (/** @type {any} */ err) {
         warnings.push(`Variant "${v?.var_label ?? 'unnamed'}" dropped: recipe failed (${err?.message || err}).`);
