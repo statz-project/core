@@ -5,6 +5,9 @@
 // `buildTriagePayload` asks which columns belong to the study at all, and `buildBlocksPayload` — over
 // only the survivors — asks how the kept ones group into descriptive and inferential elements.
 //
+// A third, `buildElementPayload`, asks for ONE block from a sentence the researcher typed, with no
+// review in between: the Element is created at once and edited afterwards like any other.
+//
 // Sibling of `standardize.js` and NOT a reuse of it. The standardisation payloads describe columns so
 // the model can correct them; these describe columns so the model can REASON about them, which needs
 // different facts: how many records, how many are missing, how many distinct values, and — for the
@@ -229,8 +232,32 @@ ns.buildBlocksPayload = function (dbData, keptHashes, meta = {}) {
     : ns.PLAN_MAX_LEVELS;
   const kept = usable.slice(0, maxColumns);
 
-  const columns = [];
-  for (const column of kept) {
+  const columns = describedColumns(kept, maxLevels);
+  if (columns.length === 0) return null;
+
+  /** @type {any} */
+  const payload = { version: ns.PLAN_PAYLOAD_VERSION };
+  if (meta.lang) payload.lang = String(meta.lang);
+  const context = readContext(meta.context);
+  if (context) payload.context = context;
+  payload.columns = columns;
+  payload.truncated = kept.length < usable.length ? { kept: kept.length, total: usable.length } : null;
+  payload.hash = fnv1a(canonicalStringify(payload));
+  return payload;
+};
+
+/**
+ * The blocks entry: the triage counts, plus the levels of a qualitative or list column, or the
+ * stats of a numeric one. Shared by the blocks payload and the element payload, which ask the same
+ * question about a column — what it is, and whether it can sit on either side of a relationship.
+ *
+ * @param {any[]} columns
+ * @param {number} maxLevels
+ * @returns {any[]}
+ */
+function describedColumns(columns, maxLevels) {
+  const out = [];
+  for (const column of columns) {
     const read = readColumn(column);
     if (!read) continue;
     /** @type {any} */
@@ -251,15 +278,70 @@ ns.buildBlocksPayload = function (dbData, keptHashes, meta = {}) {
       // small one.
       if (read.items.length > maxLevels) entry.levels_truncated = read.items.length;
     }
-    columns.push(entry);
+    out.push(entry);
   }
+  return out;
+}
+
+/**
+ * Levels sent per qualitative or list column in the ELEMENT payload.
+ *
+ * Half of the blocks payload's, because the question is narrower. The blocks call groups a whole
+ * database and needs to see what each variable is; this one finds the variables a sentence NAMES,
+ * and the label does most of that. The levels stay for the two judgements the label cannot carry:
+ * whether a variable varies enough to be a response, and what "the outcome" refers to when no label
+ * says so. A first guess, to be settled by the bench.
+ */
+ns.PLAN_ELEMENT_MAX_LEVELS = 4;
+
+/**
+ * Characters kept from the researcher's request. A request names one table; a paragraph is already
+ * more than one, and the cap is for cost, not for safety — the output schema is the guard.
+ */
+ns.PLAN_ELEMENT_MAX_REQUEST_CHARS = 1000;
+
+/**
+ * One Element from a sentence: "describe the laboratory variables", "relate the outcome to sex and
+ * age".
+ *
+ * Every usable column of ONE database, in the blocks shape, plus the request. No triage and no
+ * study context: the request is the whole brief, and a column it does not name is simply not
+ * chosen.
+ *
+ * **The request travels inside the payload**, as the study context does in the blocks one, so the
+ * hash follows it: the same database asked two different things is two different questions.
+ *
+ * **`lang` is sent**: the answer carries a title, and the terms it could not find are quoted back
+ * to the researcher.
+ *
+ * @param {any} dbData  Parsed `Db_data`.
+ * @param {{request?: string, lang?: string, maxColumns?: number, maxLevels?: number}=} meta
+ * @returns {any}
+ */
+ns.buildElementPayload = function (dbData, meta = {}) {
+  const request = String(meta.request ?? '').trim().slice(0, ns.PLAN_ELEMENT_MAX_REQUEST_CHARS);
+  // No request, no question. Sent anyway, the model would pick variables for a table nobody asked
+  // for, and the researcher would pay for it.
+  if (!request) return null;
+
+  const usable = usableColumns(dbData);
+  if (usable.length === 0) return null;
+
+  const maxColumns = Number.isFinite(meta.maxColumns) && Number(meta.maxColumns) > 0
+    ? Number(meta.maxColumns)
+    : ns.PLAN_MAX_COLUMNS;
+  const maxLevels = Number.isFinite(meta.maxLevels) && Number(meta.maxLevels) > 0
+    ? Number(meta.maxLevels)
+    : ns.PLAN_ELEMENT_MAX_LEVELS;
+  const kept = usable.slice(0, maxColumns);
+
+  const columns = describedColumns(kept, maxLevels);
   if (columns.length === 0) return null;
 
   /** @type {any} */
   const payload = { version: ns.PLAN_PAYLOAD_VERSION };
   if (meta.lang) payload.lang = String(meta.lang);
-  const context = readContext(meta.context);
-  if (context) payload.context = context;
+  payload.request = request;
   payload.columns = columns;
   payload.truncated = kept.length < usable.length ? { kept: kept.length, total: usable.length } : null;
   payload.hash = fnv1a(canonicalStringify(payload));

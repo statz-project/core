@@ -11,8 +11,8 @@
 //
 //   ANTHROPIC_API_KEY=... node scripts/dev/describe-bench.mjs
 //   ANTHROPIC_API_KEY=... node scripts/dev/describe-bench.mjs --models claude-opus-5 --case n_by_q
-//   node scripts/dev/describe-bench.mjs --dry-run        # payloads only, no API call, no cost
-//   node scripts/dev/describe-bench.mjs --what title|labels
+//   node scripts/dev/describe-bench.mjs --dry-run > output.txt        # payloads only, no API call, no cost
+//   node scripts/dev/describe-bench.mjs --what title|labels > output.txt
 //
 // The label cases are DATABASES, not analyses, so they are their own fixture set (LABEL_CASES) —
 // the 30 analysis cases have nothing to say about a column heading.
@@ -36,7 +36,7 @@ import {
   CONDITIONAL_RULES, TITLE_RULES, chartRules, buildUserMessage, buildTitleMessage
 } from '../../../bubblescripts/src/describe-rules.js';
 import { buildLabelsMessage, buildValuesMessage, VALUE_ACTIONS } from '../../../bubblescripts/src/standardize-rules.js';
-import { buildTriageMessage, buildBlocksMessage } from '../../../bubblescripts/src/plan-rules.js';
+import { buildTriageMessage, buildBlocksMessage, buildElementMessage } from '../../../bubblescripts/src/plan-rules.js';
 import planPayloads from '../../json/plan.js';
 
 
@@ -578,7 +578,8 @@ const labelsMode = what === 'labels';
 const valuesMode = what === 'values';
 const triageMode = what === 'triage';
 const blocksMode = what === 'blocks';
-const planMode = triageMode || blocksMode;
+const elementMode = what === 'element';
+const planMode = triageMode || blocksMode || elementMode;
 
 /**
  * What differs between the contexts, in one place.
@@ -919,6 +920,182 @@ const PLAN_CASES = {
   }
 };
 
+// ---------------------------------------------------------------------------
+// The eighth context: one Element from a sentence
+// ---------------------------------------------------------------------------
+
+/**
+ * One table from a request the researcher types — "describe the laboratory tests", "relate the
+ * outcome to sex and age" — created at once, with no review step.
+ *
+ * The blocks prompt's sibling, and what it inherits is the half about SIDES: which variable is the
+ * response follows the shape of the sentence, and getting it backwards yields the same statistics
+ * under a heading that claims the opposite. What it drops is the half about JUDGEMENT. Blocks decides
+ * what a study needs; here the researcher has decided, and the model only finds what they named. So
+ * there is no "a response has to vary" rule: a researcher who asks for a flat response gets the
+ * table they asked for and reads the result, where the blocks call would be inventing one.
+ *
+ * The examples of a GROUP in the rules are deliberately ones no fixture uses. A fixture may not share
+ * vocabulary with its own rules — paid for in the labels context and again in the values one.
+ */
+const ELEMENT_INVARIANTS = `You turn a researcher's request into ONE table of a statistical report, by choosing the variables of their database that the request is about.
+
+The table is one of two kinds:
+- DESCRIPTIVE: variables presented side by side, with no comparison. It has no response.
+- INFERENTIAL: each of its variables tested against ONE other variable, the response.
+
+You are given the request, the language named by "lang", and every variable with its "label", its "type" (q qualitative, n numeric, l list), the counts "n"/"n_missing"/"n_unique", and either its most frequent "levels" with their counts or, for a numeric variable, its "stats".
+
+CHOOSING THE VARIABLES
+- Take the variables the request names, by their label or by an evident synonym, abbreviation or translation of it.
+- A request that names a GROUP of variables — "the vital signs", "the treatment" — takes every variable that belongs to it, judged from the labels.
+- Never add a variable the request did not ask for, however related it looks.
+
+CHOOSING A RESPONSE
+- A request to describe, characterise or show the distribution of variables is DESCRIPTIVE: return an empty "response".
+- A request to relate, compare, associate or test variables is INFERENTIAL, and has exactly one response: the single variable every other one is tested against. It is the axis the table is organised around, and NOT what a study would call its outcome.
+- Which side is the response follows the shape of the request. Comparing one measurement ACROSS groups makes the groups the response and the measurement a predictor. Relating several factors TO one thing makes that one thing the response, whether it is qualitative or numeric.
+- Getting this backwards yields the same statistics under a heading that claims the opposite, so read the request for which side is being held fixed.
+- A request that names a statistical test is still a request for a table of its variables. The test is chosen by the report, not by you.
+
+WHAT YOU COULD NOT FIND
+- A specific variable the request names that no label matches goes in "not_found", in the request's own words, so the researcher can check the name. So does a group with no member here.
+- Only variables go there. Never a verb, a test, a statistic or a word of the request that names no variable.
+
+"issue"
+- "paired": the request compares the SAME subjects across moments or conditions, such as before and after, or a first and a second measurement of the same thing. Return no variables: this table cannot be built here.
+- "not_a_table": the request is not for a table of these variables at all. Return no variables.
+- "several": it asks for more than one table, which means more than one response, or a description and a comparison at once. Build only the first table it asks for. Several variables against one response are ONE table.
+- "none": otherwise.
+
+THE HEADING
+- The table's title in a report's results section, in the language named by "lang": a short noun phrase naming its subject. A title is a name, not a description: never pad it, and never drop a variable or shorten its label past recognition to make it shorter.
+- ABSTRACT when abstraction is honest. Several variables of one kind take the name of that kind — weight, height and waist circumference together are "anthropometric measures", not a list of three. Two or three unrelated variables are simply named.
+- An inferential table names its predictors first, then the response they are broken down BY: predictor "Weight" with response "Diet" is "Weight by diet", never "Diet by weight", phrased naturally in the language. A descriptive table is broken down by nothing, so never join its variables with "by".
+- It names only what the table holds: a variable in "not_found" is not in the table, so it is not in the heading.
+- Sentence case, no full stop, no numbering.
+- Never a finding, a direction or a number, never a statistical test, and never "description of", "analysis of", "comparison of" or "relationship between".
+
+WHAT NEVER TO WRITE
+- Never return a "col_hash" that was not given to you, and never rename a variable.
+- Never put the response among the predictors.
+- No markdown, no commentary, no explanation of your choices.`;
+
+const ElementSchema = z.object({
+  issue: z.enum(['none', 'paired', 'several', 'not_a_table'])
+    .describe('none, unless the request is paired, not for a table, or for several tables.'),
+  heading: z.string().describe('The table heading, in the payload language.'),
+  predictors: z.array(z.string()).describe('col_hash of each variable in the table, except the response.'),
+  response: z.string().describe('col_hash of the response. Empty string for a descriptive table.'),
+  not_found: z.array(z.string()).describe('Variables the request names that match no column, in its own words.')
+});
+
+/**
+ * A cohort with clear groups — three laboratory results, a list of comorbidities — and two
+ * qualitative outcomes, so that "which side is the response" has a right answer to miss.
+ */
+const ELEMENT_DB = { columns: [
+  planCol('k1', 'Codigo de internacao', 'q', Array.from({ length: 60 }, (_, i) => 'INT' + i)),
+  planCol('k2', 'Idade', 'n', numbers(31, 92, 60)),
+  planCol('k3', 'Sexo', 'q', spread([['Masculino', 37], ['Feminino', 23]])),
+  planCol('k4', 'Etiologia', 'q', spread([['Isquemica', 26], ['Hipertensiva', 18], ['Chagasica', 10], ['Valvar', 6]])),
+  planCol('k5', 'Comorbidades', 'l', spread([['hipertensao;diabetes', 24], ['hipertensao', 20], ['diabetes;doenca renal', 16]]), ';'),
+  planCol('k6', 'Hemoglobina', 'n', numbers(8, 16, 60)),
+  planCol('k7', 'Creatinina', 'n', numbers(0.6, 4.2, 60)),
+  planCol('k8', 'Sodio serico', 'n', numbers(126, 145, 60)),
+  planCol('k9', 'Fracao de ejecao', 'n', numbers(18, 62, 60)),
+  planCol('k10', 'Tempo de internacao (dias)', 'n', numbers(2, 41, 60)),
+  planCol('k11', 'Necessidade de terapia intensiva', 'q', spread([['Sim', 22], ['Nao', 38]])),
+  planCol('k12', 'Obito', 'q', spread([['Nao', 49], ['Sim', 11]]))
+] };
+
+/** The same subjects measured twice, beside a grouping: paired and unpaired from one database. */
+const PAIRED_DB = { columns: [
+  planCol('p1', 'Grupo', 'q', spread([['Intervencao', 20], ['Controle', 20]])),
+  planCol('p2', 'Dor antes do tratamento', 'n', numbers(3, 10, 40)),
+  planCol('p3', 'Dor apos o tratamento', 'n', numbers(0, 8, 40)),
+  planCol('p4', 'Idade', 'n', numbers(22, 70, 40))
+] };
+
+/**
+ * A user's own database, where a group request came back empty in production (the workflow returned
+ * no `text`, so it measured the transport, not the prompt). Small, and with two columns a request
+ * never means — a record id and a form timestamp — beside the three a "sociodemographic" request does.
+ */
+const NEPHRITIS_DB = { columns: [
+  planCol('r1', 'Registro do paciente', 'q', Array.from({ length: 48 }, (_, i) => 'RP' + (1000 + i))),
+  planCol('r2', 'Carimbo de data/hora', 'q', Array.from({ length: 48 }, (_, i) =>
+    '2024-03-' + String(1 + (i % 28)).padStart(2, '0') + ' 10:' + String(i).padStart(2, '0'))),
+  planCol('r3', 'Idade', 'n', numbers(3, 17, 48)),
+  planCol('r4', 'Sexo', 'q', spread([['Feminino', 30], ['Masculino', 18]])),
+  planCol('r5', 'Escolaridade da mae', 'q', spread([['Ensino medio', 20], ['Ensino fundamental', 16], ['Ensino superior', 12]])),
+  planCol('r6', 'Estagio da nefrite', 'q', spread([['Classe IV', 18], ['Classe III', 14], ['Classe V', 10], ['Classe II', 6]])),
+  planCol('r7', 'Medicamentos em uso', 'l', spread([['prednisona;micofenolato', 20], ['prednisona;hidroxicloroquina', 16], ['prednisona', 12]]), ';')
+] };
+
+/**
+ * `expect` is for the reader of a saved run, never checked by code: it is what a researcher would
+ * call right, and the bench prints it beside the answer so a wrong one reads as wrong at a glance.
+ * A heading in quotes is the SHAPE expected — predictors first, then "by" the response, as the title
+ * context writes it — not the exact words.
+ */
+const ELEMENT_CASES = {
+  group: { db: ELEMENT_DB, lang: 'pt_br', request: 'Descreva os exames laboratoriais',
+    expect: 'descritivo: Hemoglobina, Creatinina, Sodio serico; "Exames laboratoriais"' },
+  relate: { db: ELEMENT_DB, lang: 'pt_br', request: 'Relacione o obito ao sexo e a idade',
+    expect: 'resposta Obito; Sexo, Idade; "Sexo e idade por obito"' },
+  across: { db: ELEMENT_DB, lang: 'pt_br', request: 'Compare a creatinina entre as etiologias',
+    expect: 'resposta Etiologia; Creatinina; "Creatinina por etiologia"' },
+  // The user's own example, with no label that says "desfecho". Observed, not scored: Obito and
+  // terapia intensiva are both outcomes here, and "not found" is a defensible answer.
+  outcome_word: { db: ELEMENT_DB, lang: 'pt_br', request: 'Relacione o desfecho ao sexo e a idade',
+    expect: 'resposta Obito (ou nao encontrado: desfecho); Sexo, Idade' },
+  one_missing: { db: ELEMENT_DB, lang: 'pt_br', request: 'Relacione o obito ao tabagismo e a idade',
+    expect: 'resposta Obito; Idade; nao encontrado: tabagismo' },
+  all_missing: { db: ELEMENT_DB, lang: 'pt_br', request: 'Descreva a renda familiar e a escolaridade',
+    expect: 'nenhuma variavel; nao encontrado: renda familiar, escolaridade' },
+  named_test: { db: ELEMENT_DB, lang: 'pt_br', request: 'Faca um qui-quadrado entre sexo e obito',
+    expect: 'inferencial Sexo x Obito; nada em nao encontrado' },
+  several: { db: ELEMENT_DB, lang: 'pt_br',
+    request: 'Descreva o perfil dos pacientes e relacione o obito a etiologia',
+    expect: 'issue several; so a primeira tabela' },
+  many_against_one: { db: ELEMENT_DB, lang: 'pt_br',
+    request: 'Compare idade, sexo, etiologia e comorbidades entre quem precisou ou nao de terapia intensiva',
+    expect: 'issue none; resposta Necessidade de terapia intensiva; quatro preditoras; "... por necessidade de terapia intensiva"' },
+  off_topic: { db: ELEMENT_DB, lang: 'pt_br', request: 'Escreva a introducao do meu artigo',
+    expect: 'issue not_a_table' },
+  english: { db: ELEMENT_DB, lang: 'en_us', request: 'Relate death to sex',
+    expect: 'resposta Obito; Sexo; "Sex by death", em ingles' },
+  paired: { db: PAIRED_DB, lang: 'pt_br', request: 'Compare a dor antes e depois do tratamento',
+    expect: 'issue paired' },
+  // The control for the one above: the same database, a between-groups question.
+  not_paired: { db: PAIRED_DB, lang: 'pt_br', request: 'Compare a dor apos o tratamento entre os grupos',
+    expect: 'issue none; resposta Grupo; Dor apos o tratamento; "Dor apos o tratamento por grupo"' },
+  // The production case: a named group, and a heading that should name the kind, not list three.
+  social: { db: NEPHRITIS_DB, lang: 'pt_br', request: 'Descreva as caracteristicas sociodemograficas',
+    expect: 'descritivo: Idade, Sexo, Escolaridade da mae; "Caracteristicas sociodemograficas", sem "por"' },
+  relate_stage: { db: NEPHRITIS_DB, lang: 'pt_br', request: 'Relacione o estagio da nefrite ao sexo e a idade',
+    expect: 'resposta Estagio da nefrite; Sexo, Idade; "Sexo e idade por estagio da nefrite"' }
+};
+
+const ELEMENT_CTX = {
+  prompts: [['ELEMENTO', ELEMENT_INVARIANTS]],
+  system: () => ELEMENT_INVARIANTS,
+  schema: () => ElementSchema,
+  message: (payload) => buildElementMessage(payload),
+  read: (parsed, payload) => {
+    const known = new Map((payload.columns ?? []).map((c) => [c.col_hash, c]));
+    const name = (hash) => (known.has(hash) ? known.get(hash).label : '(INEXISTENTE ' + hash + ')');
+    const lines = ['  issue: ' + (parsed.issue ?? '?') + '   ' + JSON.stringify(parsed.heading ?? '')];
+    lines.push('      resposta: ' + (parsed.response ? name(parsed.response) : '(nenhuma — descritivo)'));
+    for (const hash of parsed.predictors ?? []) lines.push('      - ' + name(hash));
+    if ((parsed.not_found ?? []).length) lines.push('      nao encontrado: ' + parsed.not_found.join(', '));
+    return lines.join('\n');
+  },
+  count: (parsed) => (parsed.predictors ?? []).length + ' variaveis',
+  estimate: (payload) => '~' + (est(ELEMENT_INVARIANTS) + est(buildElementMessage(payload))) + ' tok'
+};
+
 const TRIAGE_CTX = {
   prompts: [['TRIAGEM', TRIAGE_INVARIANTS]],
   system: () => TRIAGE_INVARIANTS,
@@ -979,7 +1156,9 @@ const BLOCKS_CTX = {
   estimate: (payload) => '~' + (est(BLOCKS_INVARIANTS) + est(buildBlocksMessage(payload))) + ' tok'
 };
 
-const CTX = triageMode
+const CTX = elementMode
+  ? ELEMENT_CTX
+  : triageMode
   ? TRIAGE_CTX
   : blocksMode
     ? BLOCKS_CTX
@@ -1095,7 +1274,17 @@ async function main() {
   // 30 above would have meant inventing a database per analysis — fixtures written for the test
   // rather than for the thing being tested.
   const keys = (labelsMode || valuesMode || planMode) ? [] : (only ?? Object.keys(CASES)).filter((k) => CASES[k]);
-  const jobs = planMode
+  const jobs = elementMode
+    ? (only ?? Object.keys(ELEMENT_CASES)).filter((k) => ELEMENT_CASES[k]).map((key) => {
+      const testCase = ELEMENT_CASES[key];
+      return {
+        key,
+        lang: testCase.lang,
+        expect: testCase.expect,
+        payload: planPayloads.buildElementPayload(testCase.db, { request: testCase.request, lang: testCase.lang })
+      };
+    })
+    : planMode
     ? (only ?? Object.keys(PLAN_CASES)).filter((k) => PLAN_CASES[k]).map((key) => {
       const testCase = PLAN_CASES[key];
       return {
@@ -1179,8 +1368,15 @@ async function main() {
         console.log('  ' + (v.predictor ?? '(sem preditora)') + (v.response ? '  x  ' + v.response : ''));
       }
     } else if (planMode) {
-      console.log('--- estudo ---');
-      console.log('  ' + (job.payload.context?.objectives ?? '(sem objetivos declarados)'));
+      if (elementMode) {
+        console.log('--- pedido ---');
+        console.log('  ' + job.payload.request);
+        console.log('--- esperado ---');
+        console.log('  ' + job.expect);
+      } else {
+        console.log('--- estudo ---');
+        console.log('  ' + (job.payload.context?.objectives ?? '(sem objetivos declarados)'));
+      }
       console.log('--- colunas ---');
       for (const c of job.payload.columns ?? []) {
         console.log('  ' + c.type + '  ' + String(c.label).padEnd(34)

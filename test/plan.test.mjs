@@ -275,3 +275,60 @@ test("the two payloads declare the same schema version, separately from the othe
   assert.equal(buildBlocksPayload(source, ["h1"]).version, plan.PLAN_PAYLOAD_VERSION);
   assert.equal(typeof plan.PLAN_PAYLOAD_VERSION, "number");
 });
+
+// ---------------------------------------------------------------------------
+// One Element from a sentence
+// ---------------------------------------------------------------------------
+
+const { buildElementPayload } = plan;
+
+test("the element payload is the request plus every usable column, in the blocks shape", () => {
+  const source = db([
+    withValues(["F", "M", "F"], { col_hash: "sx", col_label: "Sexo" }),
+    withValues(["30", "41", "52"], { col_hash: "id", col_label: "Idade", col_type: "n" }),
+    withValues(["x"], { col_hash: "gone", col_del: true })
+  ]);
+  const payload = buildElementPayload(source, { request: "  Relacione sexo e idade  ", lang: "pt_br" });
+  assert.deepEqual(Object.keys(payload).sort(), ["columns", "hash", "lang", "request", "truncated", "version"]);
+  assert.equal(payload.request, "Relacione sexo e idade");
+  assert.equal(payload.version, plan.PLAN_PAYLOAD_VERSION);
+  // No triage here: every column the database offers, minus the ones it excluded itself.
+  assert.deepEqual(hashes(payload), ["sx", "id"]);
+  assert.deepEqual(payload.columns[0].levels, [{ value: "F", count: 2 }, { value: "M", count: 1 }]);
+  assert.deepEqual(Object.keys(payload.columns[1].stats).sort(), ["max", "mean", "min", "sd"]);
+  // And no study context: the request is the whole brief.
+  assert.ok(!("context" in payload));
+});
+
+test("the element payload sends fewer levels than the blocks one", () => {
+  const values = ["a", "b", "c", "d", "e", "f"].flatMap((v, i) => Array(6 - i).fill(v));
+  const payload = buildElementPayload(db([withValues(values)]), { request: "descreva" });
+  assert.equal(payload.columns[0].levels.length, plan.PLAN_ELEMENT_MAX_LEVELS);
+  assert.equal(payload.columns[0].levels_truncated, 6);
+  assert.ok(plan.PLAN_ELEMENT_MAX_LEVELS < plan.PLAN_MAX_LEVELS);
+});
+
+test("no request, or nothing to choose from, is no payload", () => {
+  assert.equal(buildElementPayload(db([withValues(["a"])]), { request: "   " }), null);
+  assert.equal(buildElementPayload(db([withValues(["a"])]), {}), null);
+  assert.equal(buildElementPayload(db([]), { request: "descreva" }), null);
+});
+
+test("the request is capped, and the hash follows it", () => {
+  const source = db([withValues(["a", "b"])]);
+  const long = buildElementPayload(source, { request: "x".repeat(5000) });
+  assert.equal(long.request.length, plan.PLAN_ELEMENT_MAX_REQUEST_CHARS);
+  assert.notEqual(
+    buildElementPayload(source, { request: "descreva" }).hash,
+    buildElementPayload(source, { request: "relacione" }).hash,
+    "the same database asked two things is two questions"
+  );
+});
+
+test("the blocks payload is unchanged by the shared column builder", () => {
+  // `describedColumns` was lifted out of `buildBlocksPayload` for the element payload; the blocks
+  // entry must still carry its full level count.
+  const values = Array.from({ length: 12 }, (_, i) => "v" + i);
+  const payload = buildBlocksPayload(db([withValues(values)]), ["h1"]);
+  assert.equal(payload.columns[0].levels.length, plan.PLAN_MAX_LEVELS);
+});
