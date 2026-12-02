@@ -756,6 +756,25 @@ HOW TO ANSWER
  *   allowed is a list response with a list predictor, and that is enforced in the normaliser rather
  *   than here: l x l needs subset_items on both sides, which this feature never collects.
  */
+/**
+ * How large a block may grow. A researcher can join two tables in Word in a minute and has to rebuild
+ * one long table to split it, so the rules lean toward splitting — but splitting a THEME, never adding
+ * a question. `--size off` drops these lines, for the baseline they are measured against.
+ *
+ * Measured, 8 runs per case, against the same prompt without them (blocks1, blocks3):
+ * - one block of every variable, on objectives naming several themes in one sentence: descriptive
+ *   2/8 and inferential 3/8 before, 0/8 after; the largest block of a 28-variable study 11 → 8.
+ * - "Prefer more, narrower blocks" alone was read as MORE blocks: one study gained comparisons no
+ *   objective asked for. "Splitting a theme never means adding a comparison" took them back to 0/8.
+ * - A floor ("a descriptive block of one variable goes with its nearest theme") changed nothing:
+ *   the three-variable study came back 2 + 1 in 8/8 with it and 8/8 without, and its single
+ *   variable is the one the study's title names. Removed: an unproven rule is bait.
+ */
+const BLOCKS_SIZE_RULES = (flag('size') ?? ['on'])[0] === 'off' ? '' : `- A theme the objectives name in one word may hold several kinds of information (what the subjects had before, what was found in them, what was done to them), and each kind is a block of its own.
+- A block past about eight variables is almost always two themes: find the line between them. Several inferential blocks may share one response, one per theme.
+- Between one broad block and two narrower ones, choose the two: two tables are joined in a minute, while one long table has to be rebuilt to be split. Splitting a theme never means adding a comparison the objectives did not ask for.
+`;
+
 const BLOCKS_INVARIANTS = `You organise the variables of a research database into the BLOCKS a report is built from, following what the study says it is about.
 
 Each block becomes one table. There are two kinds:
@@ -767,7 +786,7 @@ You are given the study's objectives, the language to write titles in, and every
 HOW TO BUILD BLOCKS
 - Follow the objectives. Every objective should be answerable from the blocks you return, and a block that answers no objective does not belong in them.
 - Group by THEME, the way a report's sections run: who the subjects are, what was measured in them, what happened to them.
-- Variables of different types belong together freely. One block may hold qualitative, numeric and list variables at once; each is handled on its own terms.
+${BLOCKS_SIZE_RULES}- Variables of different types belong together freely. One block may hold qualitative, numeric and list variables at once; each is handled on its own terms.
 - A variable may appear in more than one block. Described in one and tested in another is the ordinary case, not a duplicate.
 - Descriptive blocks first, inferential blocks after.
 
@@ -904,6 +923,62 @@ const PLAN_CASES = {
       planCol('v4', 'Desfecho', 'q', spread([['Alta', 28], ['Transferencia', 8], ['Obito', 4]]))
     ] },
     kept: ['v1', 'v2', 'v3', 'v4']
+  },
+
+  // The qol database under the objectives a researcher actually wrote in a test: several themes named
+  // in one sentence, and "factors related to" one variable. Two blocks of everything came back 2 runs
+  // out of 3, and three blocks the other.
+  factors: {
+    lang: 'pt_br',
+    context: {
+      title: 'Nefrite lupica e fatores associados',
+      objectives: 'Descrever as caracteristicas sociodemograficas, epidemiologicas e clinicas. '
+        + 'Investigar fatores relacionados ao estagio da nefrite.'
+    },
+    get db() { return PLAN_CASES.qol.db; },
+    kept: ['c2', 'c3', 'c4', 'c5', 'c6', 'c7', 'c8']
+  },
+
+  // The worst case of the one above: the same shape of objectives over a database large enough that
+  // one block of everything is a table nobody can read. Five themes, 28 kept variables.
+  large: {
+    lang: 'pt_br',
+    context: {
+      title: 'Lesao renal aguda em terapia intensiva',
+      objectives: 'Descrever o perfil sociodemografico, clinico e laboratorial dos pacientes. '
+        + 'Investigar fatores associados a necessidade de dialise.'
+    },
+    db: { columns: [
+      planCol('g1', 'Idade', 'n', numbers(19, 88, 80)),
+      planCol('g2', 'Sexo', 'q', spread([['Masculino', 46], ['Feminino', 34]])),
+      planCol('g3', 'Raca/cor', 'q', spread([['Parda', 38], ['Branca', 27], ['Preta', 13], ['Amarela', 2]])),
+      planCol('g4', 'Escolaridade', 'q', spread([['Fundamental', 33], ['Medio', 30], ['Superior', 12], ['Nenhuma', 5]])),
+      planCol('g5', 'Renda familiar', 'q', spread([['Ate 2 salarios', 41], ['2 a 5 salarios', 29], ['Mais de 5 salarios', 10]])),
+      planCol('g6', 'Procedencia', 'q', spread([['Capital', 52], ['Interior', 28]])),
+      planCol('g7', 'Hipertensao', 'q', spread([['Sim', 47], ['Nao', 33]])),
+      planCol('g8', 'Diabetes', 'q', spread([['Nao', 51], ['Sim', 29]])),
+      planCol('g9', 'Doenca renal previa', 'q', spread([['Nao', 62], ['Sim', 18]])),
+      planCol('g10', 'Tabagismo', 'q', spread([['Nunca', 39], ['Ex-tabagista', 26], ['Atual', 15]])),
+      planCol('g11', 'IMC', 'n', numbers(17, 41, 80)),
+      planCol('g12', 'Motivo da internacao', 'q', spread([['Sepse', 31], ['Pos-operatorio', 22], ['Cardiologico', 17], ['Trauma', 10]])),
+      planCol('g13', 'Escore SOFA', 'n', numbers(2, 17, 80)),
+      planCol('g14', 'Creatinina na admissao', 'n', numbers(1, 9, 80)),
+      planCol('g15', 'Ureia', 'n', numbers(22, 240, 80)),
+      planCol('g16', 'Potassio', 'n', numbers(3, 7, 80)),
+      planCol('g17', 'Sodio', 'n', numbers(124, 152, 80)),
+      planCol('g18', 'Hemoglobina', 'n', numbers(6, 16, 80)),
+      planCol('g19', 'Leucocitos', 'n', numbers(2100, 31000, 80)),
+      planCol('g20', 'Lactato', 'n', numbers(1, 12, 80)),
+      planCol('g21', 'Bicarbonato', 'n', numbers(8, 30, 80)),
+      planCol('g22', 'Uso de vasopressor', 'q', spread([['Sim', 44], ['Nao', 36]])),
+      planCol('g23', 'Ventilacao mecanica', 'q', spread([['Sim', 39], ['Nao', 41]])),
+      planCol('g24', 'Nefrotoxicos em uso', 'l', spread([['vancomicina;aminoglicosideo', 18], ['vancomicina', 27], ['contraste iodado', 21], ['aminoglicosideo;contraste iodado', 14]]), ';'),
+      planCol('g25', 'Uso de diuretico', 'q', spread([['Sim', 49], ['Nao', 31]])),
+      planCol('g26', 'Necessidade de dialise', 'q', spread([['Nao', 54], ['Sim', 26]])),
+      planCol('g27', 'Tempo de UTI', 'n', numbers(1, 46, 80)),
+      planCol('g28', 'Obito', 'q', spread([['Nao', 57], ['Sim', 23]]))
+    ] },
+    kept: Array.from({ length: 28 }, (_, i) => 'g' + (i + 1))
   },
 
   // No objectives at all. Earns the one conditional rule the blocks context has, and the answer must
@@ -1207,7 +1282,8 @@ const BLOCKS_CTX = {
     const lines = [];
     for (const block of blocks) {
       const kind = block.kind === 'relate' ? 'INFERENCIAL' : 'descritivo';
-      lines.push('  [' + kind + ']  ' + JSON.stringify(block.title));
+      lines.push('  [' + kind + ']  ' + JSON.stringify(block.title)
+        + '  (' + (block.predictors ?? []).length + ' variaveis)');
       if (block.kind === 'relate') {
         lines.push('      resposta: ' + (block.response ? name(block.response) : '(FALTANDO)'));
         if (block.response) used.add(block.response);
@@ -1223,8 +1299,16 @@ const BLOCKS_CTX = {
   },
   count: (parsed) => {
     const blocks = parsed.blocks ?? [];
+    // The largest block is the number the size rule answers to: "one block of everything" is the
+    // failure, and a count of blocks alone hides it when a small block sits beside a huge one.
+    // The smallest is the opposite failure, once a rule leans toward splitting: a block of one
+    // variable is a sentence, not a table.
+    const sizes = blocks.map((b) => (b.predictors ?? []).length);
+    const largest = Math.max(0, ...sizes);
+    const smallest = sizes.length ? Math.min(...sizes) : 0;
     return blocks.length + ' blocos ('
-      + blocks.filter((b) => b.kind === 'relate').length + ' inferenciais)';
+      + blocks.filter((b) => b.kind === 'relate').length + ' inferenciais, maior: ' + largest
+      + ', menor: ' + smallest + ')';
   },
   estimate: (payload) => '~' + (est(BLOCKS_INVARIANTS) + est(buildBlocksMessage(payload))) + ' tok'
 };

@@ -223,6 +223,12 @@ ns.buildTriagePayload = function (dbData, meta = {}) {
  * a relationship. That judgement should rest on numbers, not on a string whose shape depends on a
  * locale.
  *
+ * **No variant is sent.** The researcher's variants reach the plan through `grouped_versions`, which
+ * the client reads and the model never does: a column with exactly one version that groups its
+ * categories is analysed in that version in every inferential block. Telling the model about
+ * versions was measured on the element call, and moved its choice of variables where no version was
+ * involved; leaving it out keeps every blocks measurement valid as it stands.
+ *
  * @param {any} dbData  Parsed `Db_data`.
  * @param {string[]} keptHashes  The `col_hash`es that survived triage and the user's review.
  * @param {{context?: any, lang?: string, maxColumns?: number, maxLevels?: number}=} meta
@@ -246,7 +252,21 @@ ns.buildBlocksPayload = function (dbData, keptHashes, meta = {}) {
     : ns.PLAN_MAX_LEVELS;
   const kept = usable.slice(0, maxColumns);
 
-  const columns = describedColumns(kept, maxLevels);
+  const columns = [];
+  /** @type {Record<string, {index: number, label: string}>} */
+  const grouped = {};
+  for (const column of kept) {
+    const read = readColumn(column);
+    if (!read) continue;
+    columns.push(describeRead(read, maxLevels));
+    // Whatever its name: here the model chooses the variables, not the researcher, so no request
+    // ever named the column over its version. Exactly one, as in the element payload.
+    const groupings = readVariants(dbData, column)
+      .filter(({ read: variantRead }) => groupsCategories(read, variantRead));
+    if (groupings.length === 1) {
+      grouped[String(column.col_hash)] = { index: groupings[0].index, label: groupings[0].read.entry.label };
+    }
+  }
   if (columns.length === 0) return null;
 
   /** @type {any} */
@@ -256,27 +276,12 @@ ns.buildBlocksPayload = function (dbData, keptHashes, meta = {}) {
   if (context) payload.context = context;
   payload.columns = columns;
   payload.truncated = kept.length < usable.length ? { kept: kept.length, total: usable.length } : null;
+  // For the client, never for the model (`buildBlocksMessage` leaves it out): the column's one
+  // grouped version, which the client puts in its place in every INFERENTIAL block.
+  if (Object.keys(grouped).length) payload.grouped_versions = grouped;
   payload.hash = fnv1a(canonicalStringify(payload));
   return payload;
 };
-
-/**
- * The blocks entry: the triage counts, plus the levels of a qualitative or list column, or the
- * stats of a numeric one. Shared by the blocks payload and the element payload, which ask the same
- * question about a column — what it is, and whether it can sit on either side of a relationship.
- *
- * @param {any[]} columns
- * @param {number} maxLevels
- * @returns {any[]}
- */
-function describedColumns(columns, maxLevels) {
-  const out = [];
-  for (const column of columns) {
-    const read = readColumn(column);
-    if (read) out.push(describeRead(read, maxLevels));
-  }
-  return out;
-}
 
 /**
  * The separator between a column's hash and a variant's index in a variant's id: `"k3.2"` is
@@ -317,6 +322,10 @@ function readVariants(dbData, column) {
 }
 
 /**
+ * The blocks entry: the triage counts, plus the levels of a qualitative or list column, or the
+ * stats of a numeric one. Shared by the blocks payload and the element payload, which ask the same
+ * question about a column — what it is, and whether it can sit on either side of a relationship.
+ *
  * @param {NonNullable<ReturnType<typeof readResolved>>} read
  * @param {number} maxLevels
  * @returns {any}

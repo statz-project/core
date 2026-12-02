@@ -417,13 +417,34 @@ test("a grouped version with a name of its own is sent like any variant", () => 
   assert.ok(!("grouped_versions" in payload));
 });
 
-test("the blocks and triage payloads send no variants yet", () => {
+test("the blocks and triage payloads send no variant to the model", () => {
   assert.deepEqual(hashes(buildBlocksPayload(db([ageWithBands()]), ["id"])), ["id"]);
   assert.deepEqual(hashes(buildTriagePayload(db([ageWithBands()]))), ["id"]);
 });
 
+test("the blocks payload names a column's one grouped version, whatever its name", () => {
+  const payload = buildBlocksPayload(db([stageWith(version("Estágio agrupado", GROUPED))]), ["st"]);
+  assert.deepEqual(hashes(payload), ["st"]);
+  assert.deepEqual(payload.grouped_versions, { st: { index: 1, label: "Estágio agrupado" } });
+});
+
+test("the blocks payload swaps nothing that is not one grouping of the same records", () => {
+  const subset = version("Estágio sem III e IV", ["I", "I", "II", "II", "", ""]);
+  const other = version("Estágio I-II", ["I-II", "I-II", "I-II", "I-II", "III", "IV"]);
+  assert.ok(!("grouped_versions" in buildBlocksPayload(db([stageWith(subset)]), ["st"])));
+  assert.ok(!("grouped_versions" in buildBlocksPayload(db([stageWith(version("A", GROUPED), other)]), ["st"])));
+  // Age cut into bands: the numeric column keeps the power.
+  assert.ok(!("grouped_versions" in buildBlocksPayload(db([ageWithBands()]), ["id"])));
+});
+
+test("a column without variants leaves the blocks payload, and its hash, as before", () => {
+  const plain = withValues(["I", "II"], { col_hash: "st" });
+  const pointerOnly = { ...plain, col_vars: [{ var_label: "x", meta: { kind: "original" } }] };
+  assert.equal(buildBlocksPayload(db([pointerOnly]), ["st"]).hash, buildBlocksPayload(db([plain]), ["st"]).hash);
+});
+
 test("the blocks payload is unchanged by the shared column builder", () => {
-  // `describedColumns` was lifted out of `buildBlocksPayload` for the element payload; the blocks
+  // `describeRead` is shared with the element payload, which sends fewer levels; the blocks
   // entry must still carry its full level count.
   const values = Array.from({ length: 12 }, (_, i) => "v" + i);
   const payload = buildBlocksPayload(db([withValues(values)]), ["h1"]);
