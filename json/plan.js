@@ -17,6 +17,7 @@
 import { fnv1a, canonicalStringify } from './hashing.js';
 import factors from './factors.js';
 import variants from './variants.js';
+import { normalize } from '../string_utils.js';
 
 /** @type {any} */
 const ns = {};
@@ -102,10 +103,23 @@ function readContext(context) {
  */
 function readColumn(column) {
   if (!column || !column.col_hash) return null;
-  const type = String(column.col_type ?? 'q');
-  const sep = String(column.col_sep ?? (type === 'l' ? ';' : ''));
+  return readResolved(factors.resolveColumn(column), String(column.col_hash),
+    String(column.col_label ?? column.col_name ?? ''));
+}
 
-  const resolved = factors.resolveColumn(column);
+/**
+ * The facts of a column ALREADY resolved — by `readColumn` for a column, by `readVariants` for a
+ * variant, whose values `resolveVariable` resolves by its own rule (see there).
+ *
+ * @param {any} resolved  `{col_type, col_sep, col_values}`, replacements and processing applied.
+ * @param {string} id  What the entry's `col_hash` says.
+ * @param {string} label
+ * @returns {{entry: TriageEntry, items: {Value: string, Count: number}[], type: string, sep: string}|null}
+ */
+function readResolved(resolved, id, label) {
+  const type = String(resolved?.col_type ?? 'q');
+  const sep = String(resolved?.col_sep ?? (type === 'l' ? ';' : ''));
+
   const values = factors.decodeColumn(resolved);
   if (!Array.isArray(values)) return null;
 
@@ -125,8 +139,8 @@ function readColumn(column) {
     sep,
     items,
     entry: {
-      col_hash: String(column.col_hash),
-      label: String(column.col_label ?? column.col_name ?? ''),
+      col_hash: id,
+      label,
       type,
       n: values.length,
       n_missing: missing,
@@ -259,28 +273,74 @@ function describedColumns(columns, maxLevels) {
   const out = [];
   for (const column of columns) {
     const read = readColumn(column);
-    if (!read) continue;
-    /** @type {any} */
-    const entry = { ...read.entry };
-
-    if (read.type === 'n') {
-      const numbers = [];
-      for (const item of read.items) {
-        const parsed = variants.parseNumericSafe(item.Value);
-        if (Number.isFinite(parsed)) for (let i = 0; i < item.Count; i += 1) numbers.push(parsed);
-      }
-      if (numbers.length > 0) entry.stats = describeNumbers(numbers);
-    } else {
-      entry.levels = read.items.slice(0, maxLevels)
-        .map((item) => ({ value: String(item.Value), count: Number(item.Count) }));
-      // Said out loud rather than left to be inferred from a short list, because the count is what
-      // tells the model a variable is a category and not a key, and a silently cut list looks like a
-      // small one.
-      if (read.items.length > maxLevels) entry.levels_truncated = read.items.length;
-    }
-    out.push(entry);
+    if (read) out.push(describeRead(read, maxLevels));
   }
   return out;
+}
+
+/**
+ * The separator between a column's hash and a variant's index in a variant's id: `"k3.2"` is
+ * `col_vars[2]` of column `k3`. The client reads the index back from the part after `variant_of`
+ * (`normalizeElement` in bubblescripts), so the id never has to be parsed on its own.
+ */
+const VARIANT_ID_SEP = '.';
+
+/**
+ * The variants of one column, each read as a column of its own.
+ *
+ * A POINTER variant is skipped: `col_vars[0]` is conventionally one, a label and nothing else, and
+ * it decodes to the column's own values — sent, it would be the column twice under two ids.
+ *
+ * Read through `resolveVariable`, and so exactly as `runAnalysis` will read the variant once it is
+ * in a signature: a derived variant carries values already resolved from its source, and only its
+ * own meta applies to them.
+ *
+ * @param {any} dbData
+ * @param {any} column
+ * @returns {{read: NonNullable<ReturnType<typeof readResolved>>, variantOf: string, index: number}[]}
+ */
+function readVariants(dbData, column) {
+  const vars = Array.isArray(column?.col_vars) ? column.col_vars : [];
+  const out = [];
+  for (let index = 0; index < vars.length; index += 1) {
+    if (!vars[index] || factors.isPointerVariant(vars[index])) continue;
+    const resolved = factors.resolveVariable(dbData, column.col_hash, index);
+    if (!resolved || resolved.varIndex !== index) continue;
+    const read = readResolved(
+      { col_type: resolved.colType, col_sep: resolved.colSep, col_values: resolved.colValues },
+      String(column.col_hash) + VARIANT_ID_SEP + index,
+      String(resolved.label ?? '')
+    );
+    if (read) out.push({ read, variantOf: String(column.col_hash), index });
+  }
+  return out;
+}
+
+/**
+ * @param {NonNullable<ReturnType<typeof readResolved>>} read
+ * @param {number} maxLevels
+ * @returns {any}
+ */
+function describeRead(read, maxLevels) {
+  /** @type {any} */
+  const entry = { ...read.entry };
+
+  if (read.type === 'n') {
+    const numbers = [];
+    for (const item of read.items) {
+      const parsed = variants.parseNumericSafe(item.Value);
+      if (Number.isFinite(parsed)) for (let i = 0; i < item.Count; i += 1) numbers.push(parsed);
+    }
+    if (numbers.length > 0) entry.stats = describeNumbers(numbers);
+  } else {
+    entry.levels = read.items.slice(0, maxLevels)
+      .map((item) => ({ value: String(item.Value), count: Number(item.Count) }));
+    // Said out loud rather than left to be inferred from a short list, because the count is what
+    // tells the model a variable is a category and not a key, and a silently cut list looks like a
+    // small one.
+    if (read.items.length > maxLevels) entry.levels_truncated = read.items.length;
+  }
+  return entry;
 }
 
 /**
@@ -301,6 +361,15 @@ ns.PLAN_ELEMENT_MAX_LEVELS = 4;
 ns.PLAN_ELEMENT_MAX_REQUEST_CHARS = 1000;
 
 /**
+ * Variants sent in the element payload, at most, in database order.
+ *
+ * Each costs what a column costs — about 90 tokens on the model that answers — and the price is
+ * flat, so the cap is what keeps a database with a variant on every column inside it. A variant past
+ * the cap is not offered: a request naming it gets "not found", and the truncated flag says why.
+ */
+ns.PLAN_ELEMENT_MAX_VARIANTS = 40;
+
+/**
  * One Element from a sentence: "describe the laboratory variables", "relate the outcome to sex and
  * age".
  *
@@ -313,6 +382,13 @@ ns.PLAN_ELEMENT_MAX_REQUEST_CHARS = 1000;
  *
  * **`lang` is sent**: the answer carries a title, and the terms it could not find are quoted back
  * to the researcher.
+ *
+ * **The variants the researcher made are sent too**, each as one more entry right after its column:
+ * the blocks shape, its own label, an id of the column's hash and the variant's index
+ * (`"k3.2"`), and `variant_of` naming the column. A variant is a variable
+ * the researcher built to be analysed — rare categories grouped, ages cut into bands — and a request
+ * naming it by its label found nothing before. A database with no variants sends exactly the
+ * payload, and so the hash, it always did.
  *
  * @param {any} dbData  Parsed `Db_data`.
  * @param {{request?: string, lang?: string, maxColumns?: number, maxLevels?: number}=} meta
@@ -335,7 +411,35 @@ ns.buildElementPayload = function (dbData, meta = {}) {
     : ns.PLAN_ELEMENT_MAX_LEVELS;
   const kept = usable.slice(0, maxColumns);
 
-  const columns = describedColumns(kept, maxLevels);
+  // Each column, then its variants: a variant beside its column is read as a version of it, and
+  // the database's order of the columns themselves is kept.
+  const columns = [];
+  /** @type {Record<string, {index: number, label: string}>} */
+  const grouped = {};
+  let variantsSent = 0;
+  let variantsTotal = 0;
+  for (const column of kept) {
+    const read = readColumn(column);
+    if (!read) continue;
+    columns.push(describeRead(read, maxLevels));
+    const sameName = [];
+    for (const { read: variantRead, variantOf, index } of readVariants(dbData, column)) {
+      // A version under its column's own name — the variant popup's default name — is not sent.
+      // The request cannot tell the two apart, and the model would take either, or both: the client
+      // decides instead (`grouped_versions`, below).
+      if (labelKey(variantRead.entry.label) === labelKey(read.entry.label)) {
+        if (groupsCategories(read, variantRead)) sameName.push({ index, label: variantRead.entry.label });
+        continue;
+      }
+      variantsTotal += 1;
+      if (variantsSent >= ns.PLAN_ELEMENT_MAX_VARIANTS) continue;
+      variantsSent += 1;
+      columns.push({ ...describeRead(variantRead, maxLevels), variant_of: variantOf });
+    }
+    // Exactly one: with two grouped versions under one name, which grouping was meant is not
+    // something to guess, and the column is used as it is.
+    if (sameName.length === 1) grouped[String(column.col_hash)] = sameName[0];
+  }
   if (columns.length === 0) return null;
 
   /** @type {any} */
@@ -343,10 +447,47 @@ ns.buildElementPayload = function (dbData, meta = {}) {
   if (meta.lang) payload.lang = String(meta.lang);
   payload.request = request;
   payload.columns = columns;
-  payload.truncated = kept.length < usable.length ? { kept: kept.length, total: usable.length } : null;
+  // Counted in VARIABLES here, columns and variants together: what the flag tells the model is that
+  // a variable the request names may exist and not have been sent, whichever of the two caps cut it.
+  const notSent = usable.slice(kept.length)
+    .reduce((sum, column) => sum + 1 + (Array.isArray(column.col_vars)
+      ? column.col_vars.filter((v) => v && !factors.isPointerVariant(v)).length
+      : 0), 0) + (variantsTotal - variantsSent);
+  payload.truncated = notSent > 0 ? { kept: columns.length, total: columns.length + notSent } : null;
+  // For the client, never for the model: `buildElementMessage` leaves it out. Inside the payload so
+  // the hash covers it, as it covers everything the answer is read against.
+  if (Object.keys(grouped).length) payload.grouped_versions = grouped;
   payload.hash = fnv1a(canonicalStringify(payload));
   return payload;
 };
+
+/**
+ * A label as the researcher reads it: case, accents and spacing aside. "Estágio da nefrite" and
+ * "estagio  da nefrite" are one name.
+ *
+ * @param {string} label
+ */
+function labelKey(label) {
+  return normalize(String(label ?? ''), true).replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Does `version` group the categories of `original`: the same records, in fewer categories?
+ *
+ * Read from the data rather than from the recipe, because several recipes do it — levels merged, or
+ * replaced into one another — and one that looks like it does not: a subset drops categories by
+ * making their records MISSING, which is a different table, and the equal `n_missing` catches it.
+ * Qualitative only: a numeric column cut into bands loses power where a grouping gains it.
+ *
+ * @param {NonNullable<ReturnType<typeof readResolved>>} original
+ * @param {NonNullable<ReturnType<typeof readResolved>>} version
+ */
+function groupsCategories(original, version) {
+  return original.type === 'q' && version.type === 'q'
+    && version.entry.n === original.entry.n
+    && version.entry.n_missing === original.entry.n_missing
+    && version.entry.n_unique < original.entry.n_unique;
+}
 
 /**
  * min / max / mean / sd, rounded to something a model can read.

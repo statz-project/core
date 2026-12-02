@@ -1034,6 +1034,42 @@ const NEPHRITIS_DB = { columns: [
 ] };
 
 /**
+ * The cohort above with three variants a researcher would make, each derived row by row from its
+ * column's own values, behind a pointer at `col_vars[0]` as `addVariant` seeds it:
+ *
+ * - age cut into three bands, a numeric column becoming a qualitative one;
+ * - the aetiology with its two rare categories (10 and 6) grouped into one, the inferential use;
+ * - the log of creatinine, a version that keeps the type, which a group request must not pick up.
+ *
+ * A copy, so that the fifteen cases above keep the payload — and the hash — they were measured on.
+ */
+const planVar = (var_label, col_type, raw_values) => ({
+  var_label, col_type, col_sep: '',
+  col_values: { col_compact: false, labels: null, codes: null, raw_values },
+  meta: { kind: 'custom', recipe: {}, source_var_index: null }
+});
+const withVars = (column, ...vars) => ({
+  ...column, col_vars: [{ var_label: column.col_label, meta: { kind: 'original' } }, ...vars]
+});
+const baseOf = (hash) => ELEMENT_DB.columns.find((c) => c.col_hash === hash);
+const valuesOf = (hash) => baseOf(hash).col_values.raw_values;
+const VARIANT_DB = { columns: ELEMENT_DB.columns.map((column) => {
+  if (column.col_hash === 'k2') {
+    return withVars(column, planVar('Faixa etaria', 'q', valuesOf('k2').map((v) =>
+      (Number(v) < 50 ? 'Menos de 50 anos' : Number(v) < 70 ? '50 a 69 anos' : '70 anos ou mais'))));
+  }
+  if (column.col_hash === 'k4') {
+    return withVars(column, planVar('Etiologia agrupada', 'q', valuesOf('k4').map((v) =>
+      (v === 'Chagasica' || v === 'Valvar' ? 'Outras' : v))));
+  }
+  if (column.col_hash === 'k7') {
+    return withVars(column, planVar('Log da creatinina', 'n', valuesOf('k7').map((v) =>
+      String(Math.round(Math.log(Number(v)) * 1000) / 1000))));
+  }
+  return column;
+}) };
+
+/**
  * `expect` is for the reader of a saved run, never checked by code: it is what a researcher would
  * call right, and the bench prints it beside the answer so a wrong one reads as wrong at a glance.
  * A heading in quotes is the SHAPE expected — predictors first, then "by" the response, as the title
@@ -1075,7 +1111,38 @@ const ELEMENT_CASES = {
   social: { db: NEPHRITIS_DB, lang: 'pt_br', request: 'Descreva as caracteristicas sociodemograficas',
     expect: 'descritivo: Idade, Sexo, Escolaridade da mae; "Caracteristicas sociodemograficas", sem "por"' },
   relate_stage: { db: NEPHRITIS_DB, lang: 'pt_br', request: 'Relacione o estagio da nefrite ao sexo e a idade',
-    expect: 'resposta Estagio da nefrite; Sexo, Idade; "Sexo e idade por estagio da nefrite"' }
+    expect: 'resposta Estagio da nefrite; Sexo, Idade; "Sexo e idade por estagio da nefrite"' },
+  // ----- variants (VARIANT_DB) -----
+  var_named: { db: VARIANT_DB, lang: 'pt_br', request: 'Relacione o obito a faixa etaria e a etiologia agrupada',
+    expect: 'resposta Obito; Faixa etaria [variante], Etiologia agrupada [variante]; "Faixa etaria e etiologia agrupada por obito"' },
+  // The control: the same database, the columns named. The variants beside them must not be taken.
+  var_base: { db: VARIANT_DB, lang: 'pt_br', request: 'Relacione o obito a idade e a etiologia',
+    expect: 'resposta Obito; Idade, Etiologia (as originais, nenhuma variante); "Idade e etiologia por obito"' },
+  // Named by how it differs from its column, not by its label.
+  var_described: { db: VARIANT_DB, lang: 'pt_br', request: 'Compare a idade em faixas entre os sexos',
+    expect: 'resposta Sexo; Faixa etaria [variante]; "Faixa etaria por sexo"' },
+  // A column and its version side by side, both named: a descriptive table may hold the two.
+  var_both: { db: VARIANT_DB, lang: 'pt_br', request: 'Descreva a idade e a faixa etaria',
+    expect: 'descritivo: Idade, Faixa etaria [variante]' },
+  // A group request: the log of creatinine is a version of a lab test, not a lab test of its own.
+  var_group: { db: VARIANT_DB, lang: 'pt_br', request: 'Descreva os exames laboratoriais',
+    expect: 'descritivo: Hemoglobina, Creatinina, Sodio serico; sem Log da creatinina' },
+  // Diagnostics for the case above, which took "Fracao de ejecao" 8/8 where `group`, the same request
+  // without variants, took it 0/8. `shape` rewrites the built payload; its hash is then stale, which
+  // the bench does not read.
+  // The variant entries, with `variant_of` stripped: no rules fire. Only the extra entries differ.
+  var_group_plain: { db: VARIANT_DB, lang: 'pt_br', request: 'Descreva os exames laboratoriais',
+    shape: (p) => ({ ...p, columns: p.columns.map(({ variant_of, ...c }) => c) }),
+    expect: 'descritivo: Hemoglobina, Creatinina, Sodio serico (com ou sem o log)' },
+  // `group` with the one rule that predates variants: no variant anywhere, but a "FOR THIS DATABASE"
+  // block above the payload. Says whether any rule block moves the group, or only the variants' one.
+  group_truncated: { db: ELEMENT_DB, lang: 'pt_br', request: 'Descreva os exames laboratoriais',
+    shape: (p) => ({ ...p, truncated: { kept: p.columns.length, total: p.columns.length + 20 } }),
+    expect: 'descritivo: Hemoglobina, Creatinina, Sodio serico' },
+  // The rules, with the log of creatinine — the one numeric, lab-like entry — removed.
+  var_group_nolog: { db: VARIANT_DB, lang: 'pt_br', request: 'Descreva os exames laboratoriais',
+    shape: (p) => ({ ...p, columns: p.columns.filter((c) => c.col_hash !== 'k7.1') }),
+    expect: 'descritivo: Hemoglobina, Creatinina, Sodio serico' }
 };
 
 const ELEMENT_CTX = {
@@ -1085,7 +1152,13 @@ const ELEMENT_CTX = {
   message: (payload) => buildElementMessage(payload),
   read: (parsed, payload) => {
     const known = new Map((payload.columns ?? []).map((c) => [c.col_hash, c]));
-    const name = (hash) => (known.has(hash) ? known.get(hash).label : '(INEXISTENTE ' + hash + ')');
+    const name = (hash) => {
+      if (!known.has(hash)) return '(INEXISTENTE ' + hash + ')';
+      const entry = known.get(hash);
+      return entry.label + (entry.variant_of
+        ? ' [variante de ' + (known.get(entry.variant_of)?.label ?? entry.variant_of) + ']'
+        : '');
+    };
     const lines = ['  issue: ' + (parsed.issue ?? '?') + '   ' + JSON.stringify(parsed.heading ?? '')];
     lines.push('      resposta: ' + (parsed.response ? name(parsed.response) : '(nenhuma — descritivo)'));
     for (const hash of parsed.predictors ?? []) lines.push('      - ' + name(hash));
@@ -1281,7 +1354,8 @@ async function main() {
         key,
         lang: testCase.lang,
         expect: testCase.expect,
-        payload: planPayloads.buildElementPayload(testCase.db, { request: testCase.request, lang: testCase.lang })
+        payload: (testCase.shape ?? ((p) => p))(
+          planPayloads.buildElementPayload(testCase.db, { request: testCase.request, lang: testCase.lang }))
       };
     })
     : planMode

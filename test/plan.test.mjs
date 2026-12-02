@@ -325,6 +325,103 @@ test("the request is capped, and the hash follows it", () => {
   );
 });
 
+/** Age with a pointer at col_vars[0], as `addVariant` seeds it, and one real variant: age bands. */
+const ageWithBands = (over = {}) => withValues(["30", "41", "52", "67"], {
+  col_hash: "id", col_label: "Idade", col_type: "n",
+  col_vars: [
+    { var_label: "Idade", meta: { kind: "original" } },
+    {
+      var_label: "Faixa etaria", col_type: "q", col_sep: "",
+      col_values: { col_compact: false, labels: null, codes: null, raw_values: ["<50", "<50", ">=50", ">=50"] },
+      meta: { kind: "custom", recipe: {} }
+    }
+  ],
+  ...over
+});
+
+test("a variant is sent right after its column, as a variable of its own", () => {
+  const source = db([ageWithBands(), withValues(["F", "M", "F", "M"], { col_hash: "sx", col_label: "Sexo" })]);
+  const payload = buildElementPayload(source, { request: "relacione" });
+  // The pointer at col_vars[0] is the column itself, and is not sent twice.
+  assert.deepEqual(hashes(payload), ["id", "id.1", "sx"]);
+  const bands = payload.columns[1];
+  assert.equal(bands.variant_of, "id");
+  assert.equal(bands.label, "Faixa etaria");
+  // Read as the variant, not as its column: its own type, its own levels.
+  assert.equal(bands.type, "q");
+  assert.deepEqual(bands.levels, [{ value: "<50", count: 2 }, { value: ">=50", count: 2 }]);
+  assert.ok(!("variant_of" in payload.columns[0]));
+  assert.equal(payload.truncated, null);
+});
+
+test("a database with no variants sends the payload, and the hash, it always did", () => {
+  const plain = withValues(["30", "41"], { col_hash: "id", col_label: "Idade", col_type: "n" });
+  const pointerOnly = { ...plain, col_vars: [{ var_label: "Idade", meta: { kind: "original" } }] };
+  assert.equal(
+    buildElementPayload(db([pointerOnly]), { request: "descreva" }).hash,
+    buildElementPayload(db([plain]), { request: "descreva" }).hash
+  );
+});
+
+test("a column the database excluded takes its variants with it", () => {
+  const payload = buildElementPayload(
+    db([ageWithBands({ col_del: true }), withValues(["F"], { col_hash: "sx" })]), { request: "descreva" }
+  );
+  assert.deepEqual(hashes(payload), ["sx"]);
+});
+
+test("variants past the cap are not sent, and the payload says it was cut", () => {
+  const many = Array.from({ length: plan.PLAN_ELEMENT_MAX_VARIANTS + 2 }, (_, i) =>
+    ageWithBands({ col_hash: "c" + i }));
+  const payload = buildElementPayload(db(many), { request: "descreva" });
+  assert.equal(payload.columns.filter((c) => c.variant_of).length, plan.PLAN_ELEMENT_MAX_VARIANTS);
+  assert.deepEqual(payload.truncated, { kept: payload.columns.length, total: payload.columns.length + 2 });
+});
+
+/** Stage with its rare classes grouped (III and IV, 1 record each), under the column's own name. */
+const stageWith = (...versions) => withValues(["I", "I", "II", "II", "III", "IV"], {
+  col_hash: "st", col_label: "Estágio da nefrite",
+  col_vars: [{ var_label: "Estágio da nefrite", meta: { kind: "original" } }, ...versions]
+});
+const version = (var_label, raw_values) => ({
+  var_label, col_type: "q", col_sep: "",
+  col_values: { col_compact: false, labels: null, codes: null, raw_values },
+  meta: { kind: "custom", recipe: {} }
+});
+const GROUPED = ["I", "I", "II", "II", "III-IV", "III-IV"];
+
+test("a grouped version under the column's own name is the client's, not the model's", () => {
+  // Case, accents and spacing aside, it is the same name: the variant popup's default.
+  const payload = buildElementPayload(db([stageWith(version("estagio  da Nefrite", GROUPED))]), { request: "relacione" });
+  assert.deepEqual(hashes(payload), ["st"]);
+  assert.deepEqual(payload.grouped_versions, { st: { index: 1, label: "estagio  da Nefrite" } });
+});
+
+test("a same-name version that groups nothing is neither sent nor swapped in", () => {
+  // A subset drops categories by making their records missing: a different table, not a grouping.
+  const subset = version("Estágio da nefrite", ["I", "I", "II", "II", "", ""]);
+  const payload = buildElementPayload(db([stageWith(subset)]), { request: "relacione" });
+  assert.deepEqual(hashes(payload), ["st"]);
+  assert.ok(!("grouped_versions" in payload));
+});
+
+test("two grouped versions under one name: which grouping was meant is not guessed", () => {
+  const other = version("Estágio da nefrite", ["I-II", "I-II", "I-II", "I-II", "III", "IV"]);
+  const payload = buildElementPayload(db([stageWith(version("Estágio da nefrite", GROUPED), other)]), { request: "relacione" });
+  assert.ok(!("grouped_versions" in payload));
+});
+
+test("a grouped version with a name of its own is sent like any variant", () => {
+  const payload = buildElementPayload(db([stageWith(version("Estágio agrupado", GROUPED))]), { request: "relacione" });
+  assert.deepEqual(hashes(payload), ["st", "st.1"]);
+  assert.ok(!("grouped_versions" in payload));
+});
+
+test("the blocks and triage payloads send no variants yet", () => {
+  assert.deepEqual(hashes(buildBlocksPayload(db([ageWithBands()]), ["id"])), ["id"]);
+  assert.deepEqual(hashes(buildTriagePayload(db([ageWithBands()]))), ["id"]);
+});
+
 test("the blocks payload is unchanged by the shared column builder", () => {
   // `describedColumns` was lifted out of `buildBlocksPayload` for the element payload; the blocks
   // entry must still carry its full level count.
