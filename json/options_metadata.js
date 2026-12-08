@@ -502,7 +502,8 @@ ns.getOptionDescription = function (optionName, lang, mode = undefined, options 
 ns.getOptionDefault = function (optionName, lang) {
   const meta = ns.OPTION_METADATA[optionName];
   if (!meta) return undefined;
-  if (meta.default !== null) return meta.default;
+  // A copy of a list default: the caller writes it into its own options and may change it later.
+  if (meta.default !== null) return Array.isArray(meta.default) ? meta.default.slice() : meta.default;
   // i18n-resolved: delegate to driver's normalizer so the resolution logic is DRY.
   const resolved = /** @type {any} */ (driver).getDefaultAnalysisOptions({ lang });
   return resolved[optionName];

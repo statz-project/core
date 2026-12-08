@@ -475,3 +475,20 @@ test("a blank label or residual symbol falls back to its default", () => {
   assert.equal(typed.yes_label, 'Presente');
   assert.deepEqual(typed.residual_symbols, { greater: 'p', lower: 'l' });
 });
+
+test("a blank or out-of-range alpha falls back to 0.05; an emptied stat list to its default", () => {
+  // Reported: an emptied alpha input kept the previous value, and Number(null) = 0 would have
+  // made every test non-significant had it reached the core.
+  for (const alpha of [null, '', undefined, 0, 1, 1.5, -0.1, 'abc']) {
+    assert.equal(Statz.getDefaultAnalysisOptions({ alpha }).alpha, 0.05, 'alpha ' + JSON.stringify(alpha));
+  }
+  assert.equal(Statz.getDefaultAnalysisOptions({ alpha: 0.2 }).alpha, 0.2);
+  assert.equal(Statz.getDefaultAnalysisOptions({ alpha: '0.1' }).alpha, 0.1);
+  // An emptied multiselect reads as its default, the value the panel writes back.
+  const o = Statz.getDefaultAnalysisOptions({ stat_options_by_group: [], stat_options_numeric: [] });
+  assert.deepEqual(o.stat_options_by_group, Statz.getOptionDefault('stat_options_by_group'));
+  assert.deepEqual(o.stat_options_numeric, Statz.getOptionDefault('stat_options_numeric'));
+  // getOptionDefault hands out a copy, so a caller's change cannot alter the catalogue.
+  Statz.getOptionDefault('stat_options_by_group').push('n');
+  assert.deepEqual(Statz.getOptionDefault('stat_options_by_group'), ['mean_sd']);
+});

@@ -867,7 +867,12 @@ ns.getDefaultAnalysisOptions = function (options = {}) {
 
   const alphaValue = Number(normalized.alpha);
   normalized.symbol_style = normalized.symbol_style ?? 'numeric';
-  normalized.alpha = Number.isFinite(alphaValue) ? alphaValue : 0.05;
+  // A significance level lies strictly between 0 and 1. An emptied input reaches here as null or
+  // "", which Number() reads as 0, and alpha 0 silently made every test non-significant: blank and
+  // out-of-range values mean "the default", as a blank label does.
+  const alphaValid = normalized.alpha !== null && normalized.alpha !== '' && Number.isFinite(alphaValue)
+    && alphaValue > 0 && alphaValue < 1;
+  normalized.alpha = alphaValid ? alphaValue : 0.05;
 
   const numericStats = Array.isArray(normalized.stat_options_numeric) && normalized.stat_options_numeric.length
     ? normalized.stat_options_numeric.slice()
@@ -1379,7 +1384,7 @@ ns.summarizePredictors = function (columns, predictors, responses, data, options
     }
   }
 
-  return predictors.map(pred => {
+  const entries = predictors.map(pred => {
     const predictorCol = findAnalysisColumn(columns, pred);
     if (!predictorCol) return null;
     const predictorVals = predictorCol.raw_values; const predictorType = predictorCol.col_type; const predictorSep = predictorCol.col_sep || ';'; const formatFn = formatFns[pred.col_label] || null;
@@ -1646,10 +1651,6 @@ ns.summarizePredictors = function (columns, predictors, responses, data, options
         return summaries;
       }
     }
-    // Keyed on availability, not on the current display state — see `residuals_available` in
-    // contingency.js. Emitting it from `used_resid_*` made the flag vanish when the user merely
-    // turned `with_residuals` off, which is indistinguishable from a non-significant test.
-    if (table?.residuals_available) flagsUsed.add('has_residuals');
     // n × n is a pair-wise correlation; the header label needs both axes to be meaningful.
     const finalPredictorLabel = (predictorType === 'n' && responseType === 'n' && response?.col_label)
       ? `${pred.col_label} × ${response.col_label}`
@@ -1660,6 +1661,16 @@ ns.summarizePredictors = function (columns, predictors, responses, data, options
     }
     return { predictor: finalPredictorLabel, response: response?.col_label || null, predictor_type: predictorType, response_type: responseType, table };
   }).filter(Boolean).flat();
+  // `has_residuals` is read off the finished entries, not inside one branch: the list branches
+  // (l × q, q × l, l × l) return their per-item tables early, and a flag set only after the
+  // single-table branches missed them — an l × q at p < alpha printed its symbols while the panel
+  // never offered `with_residuals`. Keyed on availability, not on the current display state (see
+  // `residuals_available` in contingency.js): emitting it from `used_resid_*` made the flag
+  // vanish when the user merely turned `with_residuals` off.
+  if (entries.some((/** @type {any} */ entry) => entry?.table?.residuals_available)) {
+    flagsUsed?.add('has_residuals');
+  }
+  return entries;
 };
 
 /**

@@ -2579,3 +2579,41 @@ test("the tests dictionary has no key that no analysis can produce", () => {
   assert.deepEqual([...Statz.TEST_KEYS].sort(), [...emitted].sort(),
     'every tests.* key must be emitted by some branch, and every branch must use a known key');
 });
+
+test("has_residuals is raised by the list branches too (l × q, q × l)", () => {
+  // Reported: an Element with n × q, q × q and l × q predictors showed residual symbols at
+  // alpha 0.20, yet the panel never offered with_residuals. The list branches return their
+  // per-item tables early, and the flag was only set after the single-table branches.
+  const N = 80, list = [], group = [];
+  for (let i = 0; i < N; i++) {
+    const yes = i < 40;
+    group.push(yes ? 'sim' : 'nao');
+    list.push(yes ? (i % 4 === 0 ? 'b' : 'a;b') : (i % 5 === 0 ? 'a' : 'b'));
+  }
+  const col = (hash, label, values, type) => {
+    const c = Statz.makeColumn(values, { col_type: type, col_sep: ';', includeBaseVariant: true });
+    c.col_hash = hash; c.col_label = label; return c;
+  };
+  const L = col('hl', 'Lista', list, 'l'), Q = col('hq', 'Grupo', group, 'q');
+  const sig = (c) => JSON.stringify({ database_id: 'dbA', col_hash: c.col_hash, col_label: c.col_label, col_var_index: null });
+  const dbs = { dbA: { columns: [L, Q] } };
+  const run = (p, r, extra = {}) => Statz.runAnalysis([sig(p)], [sig(r)], dbs,
+    Statz.getDefaultAnalysisOptions({ mode: 'table', ...extra }));
+
+  for (const [name, p, r] of [['l × q', L, Q], ['q × l', Q, L]]) {
+    const on = run(p, r);
+    assert.ok(on.result.analysis.some((e) => e.table?.residuals_available), name + ': an item table has residuals');
+    assert.ok(on.flags.includes('has_residuals'), name + ': so the flag is raised');
+    assert.ok(Statz.getAvailableOptions(on.flags, 'table').some((o) => o.name === 'with_residuals'),
+      name + ': and the panel offers the toggle');
+    assert.ok(run(p, r, { with_residuals: false }).flags.includes('has_residuals'),
+      name + ': still raised with the display off');
+  }
+
+  // No item table with residuals → no flag.
+  const flat = col('hf', 'Lista', Array.from({ length: N }, (_, i) => (i % 2 ? 'a;b' : 'b')), 'l');
+  const res = Statz.runAnalysis([sig(flat)], [sig(Q)], { dbA: { columns: [flat, Q] } },
+    Statz.getDefaultAnalysisOptions({ mode: 'table' }));
+  assert.ok(!res.result.analysis.some((e) => e.table?.residuals_available));
+  assert.ok(!res.flags.includes('has_residuals'));
+});
