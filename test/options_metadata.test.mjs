@@ -456,3 +456,22 @@ test("an option the Likert chart cannot act on is hidden, not defaulted", () => 
   assert.equal(optionsMetadata.getOptionDefault.length, 2);
   assert.equal(optionsMetadata.getOptionDefault('chart_show_yaxis_title', 'pt_br'), true);
 });
+
+test("a blank label or residual symbol falls back to its default", () => {
+  // Reported: emptying the residual symbols in the panel kept the previous ones, and an empty
+  // string reaching the core printed no mark at all. Blank means "the default" for these texts.
+  const defaults = Statz.getDefaultAnalysisOptions({ lang: 'pt_br' });
+  const blank = Statz.getDefaultAnalysisOptions({
+    lang: 'pt_br', missing_label: '', yes_label: '   ', no_label: '',
+    residual_symbols: { greater: '', lower: ' ' }
+  });
+  assert.equal(blank.missing_label, defaults.missing_label);
+  assert.equal(blank.yes_label, defaults.yes_label);
+  assert.equal(blank.no_label, defaults.no_label);
+  assert.deepEqual(blank.residual_symbols, defaults.residual_symbols);
+  assert.ok(defaults.residual_symbols.greater && defaults.residual_symbols.lower, 'the defaults are not blank');
+  // A typed value is kept as typed, one-character symbols included.
+  const typed = Statz.getDefaultAnalysisOptions({ lang: 'pt_br', yes_label: 'Presente', residual_symbols: { greater: 'p', lower: 'l' } });
+  assert.equal(typed.yes_label, 'Presente');
+  assert.deepEqual(typed.residual_symbols, { greater: 'p', lower: 'l' });
+});

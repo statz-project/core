@@ -947,17 +947,21 @@ ns.getDefaultAnalysisOptions = function (options = {}) {
   /** @type {any} */ (normalized).chart_legend_labels_wrap = Number.isFinite(Number((/** @type {any} */ (normalized).chart_legend_labels_wrap)))
     ? Number((/** @type {any} */ (normalized).chart_legend_labels_wrap))
     : 2;
-  normalized.missing_label = normalized.missing_label ?? getDefaultMissingLabel(lang);
+  // A label or symbol left blank means "the default", not "print nothing": the panel sends what
+  // the user typed, trimmed, and an emptied input arrives as "". `??` alone kept the empty string,
+  // so the yes/no series, the missing category or the residual marks went unlabelled.
+  const filled = (/** @type {any} */ value) => (typeof value === 'string' && value.trim() === '') ? undefined : value;
+  normalized.missing_label = filled(normalized.missing_label) ?? getDefaultMissingLabel(lang);
 
   const residuals = normalized.residual_symbols ?? {};
   normalized.residual_symbols = {
-    greater: residuals.greater ?? translate('table.legends.residualGreaterSymbol', lang),
-    lower: residuals.lower ?? translate('table.legends.residualLowerSymbol', lang)
+    greater: filled(residuals.greater) ?? translate('table.legends.residualGreaterSymbol', lang),
+    lower: filled(residuals.lower) ?? translate('table.legends.residualLowerSymbol', lang)
   };
 
   const binaryLabels = getBinaryLabels(lang);
-  normalized.yes_label = normalized.yes_label ?? binaryLabels.yes;
-  normalized.no_label = normalized.no_label ?? binaryLabels.no;
+  normalized.yes_label = filled(normalized.yes_label) ?? binaryLabels.yes;
+  normalized.no_label = filled(normalized.no_label) ?? binaryLabels.no;
 
   const minCount = Number(normalized.binary_min_count);
   normalized.binary_min_count = Number.isFinite(minCount) && minCount > 0 ? Math.floor(minCount) : 1;
