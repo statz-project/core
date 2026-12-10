@@ -509,4 +509,38 @@ ns.getOptionDefault = function (optionName, lang) {
   return resolved[optionName];
 };
 
+/**
+ * Change an options bag's language, translating the options that still hold the OLD language's
+ * default. Normalized options store those defaults as text ("Sim", "Não informado"), so setting
+ * `lang` alone leaves them in the old language. A value the user typed is kept. Objects with
+ * an i18n default (`residual_symbols`) are compared leaf by leaf, so a customized symbol stays
+ * while its untouched sibling follows the language.
+ * @param {Record<string, any>|null|undefined} options
+ * @param {string} lang
+ * @returns {Record<string, any>}
+ */
+ns.setOptionsLanguage = function (options, lang) {
+  /** @type {Record<string, any>} */
+  const out = { ...(options || {}) };
+  const before = /** @type {any} */ (driver).getDefaultAnalysisOptions({ lang: out.lang });
+  const after = /** @type {any} */ (driver).getDefaultAnalysisOptions({ lang });
+  out.lang = after.lang;
+  const isPlain = (/** @type {any} */ v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  for (const [name, meta] of Object.entries(ns.OPTION_METADATA)) {
+    if (!meta.defaultI18nKey || name === 'lang' || !(name in out)) continue;
+    const current = out[name];
+    if (isPlain(current) && isPlain(before[name])) {
+      /** @type {Record<string, any>} */
+      const next = { ...current };
+      for (const key of Object.keys(before[name])) {
+        if (current[key] === before[name][key]) next[key] = after[name]?.[key];
+      }
+      out[name] = next;
+    } else if (current === before[name]) {
+      out[name] = after[name];
+    }
+  }
+  return out;
+};
+
 export default ns;

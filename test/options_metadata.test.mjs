@@ -492,3 +492,32 @@ test("a blank or out-of-range alpha falls back to 0.05; an emptied stat list to 
   Statz.getOptionDefault('stat_options_by_group').push('n');
   assert.deepEqual(Statz.getOptionDefault('stat_options_by_group'), ['mean_sd']);
 });
+
+test("setOptionsLanguage translates the defaults left from the old language and keeps typed values", () => {
+  // Normalized options store i18n defaults as text, so changing `lang` alone left "Sim" and
+  // "Não informado" in an English table.
+  const pt = Statz.getDefaultAnalysisOptions({ lang: 'pt_br', alpha: 0.1 });
+  const en = Statz.setOptionsLanguage(pt, 'en_us');
+  const enDefaults = Statz.getDefaultAnalysisOptions({ lang: 'en_us' });
+  assert.equal(en.lang, 'en_us');
+  assert.equal(en.missing_label, enDefaults.missing_label);
+  assert.equal(en.yes_label, enDefaults.yes_label);
+  assert.equal(en.no_label, enDefaults.no_label);
+  assert.deepEqual(en.residual_symbols, enDefaults.residual_symbols);
+  assert.equal(en.alpha, 0.1, 'other options untouched');
+  assert.notEqual(en.yes_label, pt.yes_label, 'the fixture really differs by language');
+
+  // A typed label stays, and a customized symbol stays while its sibling follows the language.
+  const typed = Statz.setOptionsLanguage(
+    { ...pt, yes_label: 'Presente', residual_symbols: { ...pt.residual_symbols, greater: 'p' } }, 'es_es');
+  const esDefaults = Statz.getDefaultAnalysisOptions({ lang: 'es_es' });
+  assert.equal(typed.yes_label, 'Presente');
+  assert.equal(typed.no_label, esDefaults.no_label);
+  assert.equal(typed.residual_symbols.greater, 'p');
+  assert.equal(typed.residual_symbols.lower, esDefaults.residual_symbols.lower);
+
+  // Input not mutated; an unknown language falls back as normalizeLanguage does.
+  assert.equal(pt.lang, 'pt_br');
+  assert.equal(Statz.setOptionsLanguage({ lang: 'pt_br' }, 'xx_yy').lang,
+    Statz.getDefaultAnalysisOptions({ lang: 'xx_yy' }).lang);
+});
