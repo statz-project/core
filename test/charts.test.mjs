@@ -7,8 +7,14 @@ import charts from "../json/charts/index.js";
 import optionsMetadata from "../json/options_metadata.js";
 import { chart_n_n } from "../json/charts/n_n.js";
 import { getThemePalette, getDivergingPalette } from "../json/charts/_shared.js";
+import statistics from "./helpers/stdlib_stats.mjs";
+import jStat from "jstat";
+import * as simpleStatistics from "simple-statistics";
 
 globalThis.Statz = Statz;
+Statz.stdlibStats = statistics;   // runAnalysis refuses to run without its libraries
+Statz.jStat = jStat;
+Statz.simpleStatistics = simpleStatistics;
 
 const { parsed } = parseFixture();
 

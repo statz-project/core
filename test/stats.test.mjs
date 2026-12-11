@@ -2180,7 +2180,9 @@ test("the tests taken from curated libraries keep their contract", () => {
   const saved = Statz.simpleStatistics;
   try {
     Statz.simpleStatistics = null;
-    assert.ok(Number.isNaN(corr(N, N.map((v) => v * 1.9)).correlation), 'no library ⇒ NaN, not 0');
+    const direct = Statz.summarize_n_n(N.map(String), N.map((v) => String(v * 1.9)));
+    assert.ok(Number.isNaN(direct.correlation), 'no library ⇒ NaN, not 0');
+    assert.throws(() => corr(N, N.map((v) => v * 1.9)), (e) => e.message.includes('not loaded (simple-statistics)'));
   } finally {
     Statz.simpleStatistics = saved;
   }
@@ -2616,4 +2618,34 @@ test("has_residuals is raised by the list branches too (l × q, q × l)", () => 
     Statz.getDefaultAnalysisOptions({ mode: 'table' }));
   assert.ok(!res.result.analysis.some((e) => e.table?.residuals_available));
   assert.ok(!res.flags.includes('has_residuals'));
+});
+
+test("runAnalysis refuses to run while a statistics library is missing", () => {
+  // Without stdlib the analysis used to go on with ANOTHER test: `isNormal` could not run its KS
+  // test and answered false, so two normal groups were compared with Mann-Whitney, not Student's t,
+  // and the result was saved as current. Here that moves the p-value across 0.05.
+  const bio = Statz.getColumnValues(parsed, "col_biomarker_hash").column;
+  const origin = Statz.getColumnValues(parsed, "col_origin_hash").column;
+  const sig = (c) => JSON.stringify({ database_id: 'dbA', col_hash: c.col_hash, col_label: c.col_label, col_var_index: null });
+  const run = () => Statz.runAnalysis([sig(bio)], [sig(origin)], { dbA: { columns: [bio, origin] } },
+    Statz.getDefaultAnalysisOptions({ lang: 'en_us' })).result.analysis[0].table;
+
+  const full = run();
+  assert.equal(full.test_key, 'tStudent');
+  assert.ok(full.p_value < 0.05);
+
+  // jStat is also read off globalThis, where the bundle's CDN script puts it.
+  const savedGlobal = globalThis.jStat;
+  for (const [name, label] of [['stdlibStats', 'stdlib'], ['simpleStatistics', 'simple-statistics'], ['jStat', 'jStat']]) {
+    const saved = Statz[name];
+    try {
+      Statz[name] = null;
+      if (name === 'jStat') delete globalThis.jStat;
+      assert.throws(run, (e) => e.message.includes('not loaded (' + label + ')'), label);
+    } finally {
+      Statz[name] = saved;
+      if (savedGlobal !== undefined) globalThis.jStat = savedGlobal;
+    }
+  }
+  assert.deepEqual(run(), full, 'restored');
 });

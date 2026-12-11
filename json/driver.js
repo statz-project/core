@@ -1,5 +1,5 @@
 // @ts-check
-import { formatNumberLocale, resolveSeparators } from './_env.js';
+import { assertStatsLibraries, formatNumberLocale, resolveSeparators } from './_env.js';
 import factors from './factors.js';
 import contingency from './contingency.js';
 import numeric from './numeric.js';
@@ -1775,6 +1775,7 @@ const chartDisplayOptions = (mergedOptions) => (
 );
 
 ns.runAnalysis = function (elementPredictors, elementResponses, dbs, options) {
+  assertStatsLibraries();
   const mergedOptions = ns.getDefaultAnalysisOptions(options);
   const predictors = elementPredictors.map(JSON.parse); const responses = elementResponses.map(JSON.parse); const flagsUsed = new Set();
   const lang = mergedOptions.lang;
