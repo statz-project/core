@@ -341,6 +341,10 @@ const DOCUMENT_STYLES = `
   .statz-report-title { font-size: 15px; font-weight: bold; margin: 0 0 8px; line-height: ${ns.REPORT_TEXT_STYLE.lineHeight}; }
   .statz-report-visual table { border-collapse: collapse; width: 100%; font-size: ${ns.REPORT_TABLE_STYLE.fontSizePx}px; }
   .statz-report-visual th, .statz-report-visual td { border: ${ns.REPORT_TABLE_STYLE.borderWidthPx}px solid #${ns.REPORT_TABLE_STYLE.borderColor}; padding: ${ns.REPORT_TABLE_STYLE.cellPaddingYPx}px ${ns.REPORT_TABLE_STYLE.cellPaddingXPx}px; text-align: left; }
+  /* Labels left, values centred: every column but the first. Warning rows and the footer are a
+     single spanning cell, hence a first child, and keep the left alignment. The DOCX writer and the
+     app's own stylesheet (bubblescripts/styles/styles.html) state the same rule. */
+  .statz-report-visual tr > :not(:first-child) { text-align: center; }
   .statz-report-visual th { background: #${ns.REPORT_TABLE_STYLE.headerFill}; }
   .statz-report-pending { font-size: 12px; font-style: italic; color: rgba(48,50,61,.55); }
   .statz-report-empty { font-size: 13px; font-style: italic; color: rgba(48,50,61,.55); }

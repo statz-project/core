@@ -1083,7 +1083,7 @@ test("p-values render at the same precision wherever they appear", () => {
   // of the cut-off the omnibus would use.
   const legend = combined.posthoc_legend.join(' ').replace(/<[^>]+>/g, '');
   assert.match(legend, /p=0,019/, 'post-hoc trimmed to 3 decimals too');
-  assert.match(legend, /p=&lt;0,001|p=<0,001/, 'and the sub-threshold value uses the shared cut-off');
+  assert.match(legend, /\(p&lt;0,001\)/, 'and the sub-threshold value uses the shared cut-off');
   assert.ok(!legend.includes('0,0010'), `the four-decimal threshold spelling is gone: ${legend}`);
 
   // The standalone post-hoc table goes through the same constants.
@@ -1220,4 +1220,39 @@ test("exportCombinedAsHTML renders the model rather than re-deriving it", () => 
   assert.ok(html.includes(model.footer.html), "the footer is the model's, character for character");
   assert.equal(model.rows[2].text, "cuidado <com> isto", "the model keeps the data as data");
   assert.ok(html.includes("cuidado &lt;com&gt; isto"), "and the renderer is what escapes it");
+});
+
+test("the post-hoc legend keeps every comparison, on the page and in plain text", () => {
+  // "p<0,001" read as the start of a tag: the Word footer lost all the text up to the next ">",
+  // and a group named "<x>" vanished from the page.
+  const pairs = [["II", "V", 0.0002], ["III", "V", 0.0002], ["<x>", "A & B", 0.019]];
+  const build = (lang) => exporters.buildCombinedTableModel(exporters.combineAnalysisAsSingleTable({
+    lang, analysis: [{
+      predictor: "Idade <anos>", response: "Grupo", predictor_type: "n", response_type: "q",
+      table: {
+        columns: ["Grupo"], rows: [], test_used: "Dunn", test_symbol: "¹", p_value: 0.0001, lang,
+        posthoc: pairs.map(([groupA, groupB, pValue]) => ({ groupA, groupB, pValue, significant: true }))
+      }
+    }]
+  }), "Nota: p <0,05.");
+  const { footer, rows } = build("pt_br");
+  for (const part of ["“II” versus “V” (p<0,001)", "“III” versus “V” (p<0,001)", "“<x>” versus “A & B” (p=0,019)",
+    "“Idade <anos>”", "Nota: p <0,05."]) {
+    assert.ok(footer.text.includes(part), part + " | " + footer.text);
+  }
+  assert.ok(footer.html.includes("“&lt;x&gt;” <i>versus</i> “A &amp; B” (p=0,019)"), footer.html);
+  assert.equal(rows[0].cells[0].text, "Idade <anos>", "Word prints the label, not its entities");
+  for (const lang of ["en_us", "es_es", "pt_br"]) {
+    assert.ok(!build(lang).footer.text.includes("p=<"), lang);
+    assert.match(build(lang).footer.text, /\(p<0[.,]001\)/, lang);
+  }
+});
+
+test("the free footer is text: markup typed into it is shown, not rendered", () => {
+  const typed = 'R&D <img src=x onerror="alert(1)"> e <i>p</i> < 0,05';
+  for (const over of [{}, { test_legend: [{ symbol: "¹", method: "Mann-Whitney" }] }]) {
+    const { footer } = modelOf(over, typed);
+    assert.ok(!footer.html.includes("<img") && !footer.html.includes("<i>p"), footer.html);
+    assert.ok(footer.text.endsWith(typed + "."), "Word prints what was typed: " + footer.text);
+  }
 });

@@ -32,12 +32,20 @@ const escapeAttr = (val) => escapeHtml(val).split('"').join('&quot;');
 ns.escapeHtml = escapeHtml;
 
 /**
- * Plain text of a cell whose value is markup by design. Not a sanitiser: the only markup that
- * reaches it is what `combineAnalysisAsSingleTable` wrote itself (a `<b>` around a predictor
- * name), and callers that need safety escape instead.
+ * Plain text of a fragment that is markup by design: a predictor header, the footer. Not a
+ * sanitiser: callers that need safety escape instead.
+ *
+ * A tag starts with a letter, as it does for a browser. Matching any `<` took the one in
+ * "p<0,001" for a tag and removed everything up to the next `>`, whole comparisons included, from
+ * the Word footer. The entities are the ones `escapeHtml` writes, decoded last and `&amp;` after the
+ * others, so a label that literally reads "&lt;" survives.
  * @param {unknown} val
  */
-const stripTags = (val) => String(val ?? '').replace(/<[^>]+>/g, '');
+const markupToText = (val) => String(val ?? '')
+  .replace(/<[/]?[a-z][^>]*>/gi, '')
+  .split('&lt;').join('<')
+  .split('&gt;').join('>')
+  .split('&amp;').join('&');
 
 /**
  * Parse a "maximum" render option (`maxRows`, `maxBins`, `maxLevels`).
@@ -326,11 +334,17 @@ ns.combineAnalysisAsSingleTable = function (resultObj) {
     if (table.used_resid_greater) combined.resid_symbol_greater_used = true;
     if (table.used_resid_lower) combined.resid_symbol_lower_used = true;
     if (Array.isArray(table.posthoc)) {
+      // The legend is an HTML fragment (the italic "versus"), so what goes into it is escaped here,
+      // like the predictor label above. The relation sign belongs to the value: "p=0,019", "p<0,001".
+      const relation = (/** @type {number} */ p) => {
+        const formatted = formatPValue(p, PVALUE_DECIMALS, PVALUE_THRESHOLD, lang);
+        return escapeHtml(formatted.startsWith('<') ? formatted : `=${formatted}`);
+      };
       const comparisons = table.posthoc
         .filter(p => p.significant)
-        .map(p => translate('posthoc.comparisonPair', lang, { groupA: p.groupA, groupB: p.groupB, pValue: formatPValue(p.pValue, PVALUE_DECIMALS, PVALUE_THRESHOLD, lang) }));
+        .map(p => translate('posthoc.comparisonPair', lang, { groupA: escapeHtml(p.groupA), groupB: escapeHtml(p.groupB), pValue: relation(p.pValue) }));
       if (comparisons.length) {
-        posthocByPredictor.push(translate('posthoc.comparisonEntry', lang, { predictor: obj.predictor, comparisons: comparisons.join(', ') }));
+        posthocByPredictor.push(translate('posthoc.comparisonEntry', lang, { predictor: escapeHtml(obj.predictor), comparisons: comparisons.join(', ') }));
       }
     }
   });
@@ -383,7 +397,7 @@ ns.combineAnalysisAsSingleTable = function (resultObj) {
  * them silently. `exportCombinedAsHTML` is one renderer of this model; the DOCX writer is another.
  *
  * @param {any} combined
- * @param {string=} footerFree Element's free-text footer.
+ * @param {string=} footerFree Element's free-text footer: plain text, never markup.
  * @returns {ReportTableModel|null} null when there is nothing to render.
  */
 ns.buildCombinedTableModel = function (combined, footerFree = '') {
@@ -413,7 +427,7 @@ ns.buildCombinedTableModel = function (combined, footerFree = '') {
           if (nextVal !== '') break;
           colspan++;
         }
-        cells.push({ text: stripTags(val), raw: String(val), bold: true, colspan });
+        cells.push({ text: markupToText(val), raw: String(val), bold: true, colspan });
         skip = colspan - 1;
       } else {
         cells.push({
@@ -458,7 +472,9 @@ ns.buildCombinedTableModel = function (combined, footerFree = '') {
   if (typeof footerFree === 'string') {
     const trimmed = footerFree.trim();
     if (trimmed) {
-      const punctuated = /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+      // Plain text by contract, as in the chart exporter: escaped, so markup typed into it is shown
+      // rather than run in the browser of whoever opens the shared file.
+      const punctuated = escapeHtml(/[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`);
       footerText = footerText ? `${footerText} ${punctuated}` : punctuated;
     }
   }
@@ -467,7 +483,7 @@ ns.buildCombinedTableModel = function (combined, footerFree = '') {
     lang,
     columns,
     rows,
-    footer: footerText ? { html: footerText, text: stripTags(footerText) } : null
+    footer: footerText ? { html: footerText, text: markupToText(footerText) } : null
   };
 };
 

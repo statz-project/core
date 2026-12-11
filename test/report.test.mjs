@@ -701,3 +701,13 @@ test("the running-text values are stated once, here", () => {
   assert.equal(style.lineHeight, 1.5);
   assert.equal(style.firstLineIndentPx, 48, "half an inch: a round 720 twips in Word");
 });
+
+test("the printed table centres its values and keeps its labels, warnings and footer left", async () => {
+  const doc = await exportFileAsStaticHTML(FILE, [tableElement({ footer: "Nota." })], { wrap: true });
+  assert.ok(doc.includes(".statz-report-visual tr > :not(:first-child) { text-align: center; }"));
+  // The rule selects by position, so it holds only while each row starts at the first column and
+  // the footer is one spanning cell.
+  const footer = doc.match(/<tfoot>[\s\S]*?<\/tfoot>/)[0];
+  assert.equal((footer.match(/<td/g) || []).length, 1);
+  assert.match(footer, /<td colspan="\d+" style="text-align:left;">/);
+});

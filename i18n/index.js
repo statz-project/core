@@ -155,7 +155,7 @@ const MESSAGES = {
     "posthoc": {
       "title": "Comparações múltiplas significativas",
       "comparisonEntry": "Comparações significativas para “{predictor}”: {comparisons}",
-      "comparisonPair": "“{groupA}” <i>versus</i> “{groupB}” (p={pValue})",
+      "comparisonPair": "“{groupA}” <i>versus</i> “{groupB}” (p{pValue})",
       "significantSymbol": "✔"
     },
     "variants": {
@@ -376,7 +376,7 @@ const MESSAGES = {
     "posthoc": {
       "title": "Significant multiple comparisons",
       "comparisonEntry": "Significant comparisons for “{predictor}”: {comparisons}",
-      "comparisonPair": "“{groupA}” <i>versus</i> “{groupB}” (p={pValue})",
+      "comparisonPair": "“{groupA}” <i>versus</i> “{groupB}” (p{pValue})",
       "significantSymbol": "✔"
     },
     "variants": {
@@ -597,7 +597,7 @@ const MESSAGES = {
     "posthoc": {
       "title": "Comparaciones múltiples significativas",
       "comparisonEntry": "Comparaciones significativas para “{predictor}”: {comparisons}",
-      "comparisonPair": "“{groupA}” <i>versus</i> “{groupB}” (p={pValue})",
+      "comparisonPair": "“{groupA}” <i>versus</i> “{groupB}” (p{pValue})",
       "significantSymbol": "✔"
     },
     "variants": {

@@ -158,12 +158,15 @@ function para(d, text, {
 function buildTable(d, model) {
   const width = model.columns.length || 1;
   const columnWidth = Math.floor(CONTENT_WIDTH_TWIPS / width);
+  // Labels left, values centred: the rule the printed report's stylesheet states. A row's first
+  // cell always starts at the first column, so its index within the row is enough to tell.
+  const alignOf = (index) => (index > 0 ? d.AlignmentType.CENTER : undefined);
 
-  const headerCells = model.columns.map((col) => new d.TableCell({
+  const headerCells = model.columns.map((col, i) => new d.TableCell({
     width: { size: columnWidth, type: d.WidthType.DXA },
     margins: CELL_MARGINS,
     shading: { fill: TABLE.headerFill },
-    children: [para(d, String(col), { bold: true, size: TABLE_FONT, spacingAfter: 0 })]
+    children: [para(d, String(col), { bold: true, size: TABLE_FONT, align: alignOf(i), spacingAfter: 0 })]
   }));
   const rows = [new d.TableRow({ tableHeader: true, children: headerCells })];
 
@@ -180,13 +183,13 @@ function buildTable(d, model) {
       continue;
     }
     rows.push(new d.TableRow({
-      children: row.cells.map((cell) => new d.TableCell({
+      children: row.cells.map((cell, i) => new d.TableCell({
         columnSpan: cell.colspan > 1 ? cell.colspan : undefined,
         width: cell.colspan > 1 ? undefined : { size: columnWidth, type: d.WidthType.DXA },
         margins: CELL_MARGINS,
         // `text`, never `raw`: Word has no use for a `<b>` and would print the tag. The model
         // already separated the two, and `bold` carries what the markup meant.
-        children: [para(d, cell.text, { bold: cell.bold, size: TABLE_FONT, spacingAfter: 0 })]
+        children: [para(d, cell.text, { bold: cell.bold, size: TABLE_FONT, align: alignOf(i), spacingAfter: 0 })]
       }))
     }));
   }

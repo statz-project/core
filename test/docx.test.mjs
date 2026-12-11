@@ -661,3 +661,16 @@ test("an indent in this document always means a paragraph starts", async () => {
     assert.ok(!props.includes(`w:line=`), label + " keeps Word's own single spacing");
   }
 });
+
+test("a table's values are centred and its labels are not", async () => {
+  // One rule for every analysis: only the first column holds text. A value that wraps in a narrow
+  // column reads as broken when it is flush left.
+  const xml = documentXml(readZip(await build([tableElement({ footer: "Nota de rodapé." })])));
+  const rows = xml.match(/<w:tr>[\s\S]*?<\/w:tr>/g) || [];
+  assert.ok(rows.length > 2, "a header, a predictor row and a data row");
+  for (const row of rows) {
+    const centred = (row.match(/<w:tc>[\s\S]*?<\/w:tc>/g) || [])
+      .map((cell) => cell.includes('<w:jc w:val="center"/>'));
+    assert.deepEqual(centred, centred.map((_, i) => i > 0), row);
+  }
+});
