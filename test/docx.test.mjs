@@ -290,7 +290,7 @@ test("a chart that cannot be drawn costs its figure, not the document", async ()
 
 test("the document is written in the language the report resolved", async () => {
   const pt = documentXml(readZip(await build([tableElement()], { lang: "pt_br" })));
-  const en = documentXml(readZip(await build([tableElement()], { lang: "en_us" })));
+  const en = documentXml(readZip(await build([tableElement({ result_json: analyse("table", "en_us") })], { lang: "en_us" })));
   assert.ok(pt.includes(translate("report.elementCaption", "pt_br", { n: 1 })));
   assert.ok(en.includes(translate("report.elementCaption", "en_us", { n: 1 })));
   assert.notEqual(pt, en);
@@ -672,5 +672,23 @@ test("a table's values are centred and its labels are not", async () => {
     const centred = (row.match(/<w:tc>[\s\S]*?<\/w:tc>/g) || [])
       .map((cell) => cell.includes('<w:jc w:val="center"/>'));
     assert.deepEqual(centred, centred.map((_, i) => i > 0), row);
+  }
+});
+
+test("only the element's number is italic: the table's number and the footers are upright", async () => {
+  const xml = documentXml(readZip(await build([
+    tableElement({ position: 1, footer: "Nota da tabela." }),
+    tableElement({ position: 2, type: "Graph", result_json: analyse("chart"), footer: "Nota do gráfico." })
+  ])));
+  const runs = (xml.match(/<w:r>[\s\S]*?<\/w:r>/g) || []);
+  const italic = (text) => {
+    const run = runs.find((r) => r.replace(/<[^>]*>/g, "").includes(text));
+    assert.ok(run, "missing " + text);
+    return run.includes("<w:i/>");
+  };
+  assert.equal(italic("Elemento 1"), true);
+  assert.equal(italic("Elemento 2"), true);
+  for (const text of [" · Tabela 1", " · Gráfico 1", "Nota da tabela.", "Nota do gráfico."]) {
+    assert.equal(italic(text), false, text);
   }
 });

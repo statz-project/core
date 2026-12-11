@@ -135,16 +135,21 @@ function dataUrlToBytes(dataUrl) {
  * `line` and `firstLine` are omitted rather than defaulted, so a caller that says nothing gets
  * Word's own single spacing and no indent — which is what a table cell and a footnote want.
  * @param {any} d The docx namespace.
+ * @param {string} text
+ * @param {any=} options `upright` is text that follows in the same paragraph, never italic.
  */
 function para(d, text, {
-  bold = false, italics = false, size, align, spacingAfter = 120, style, line, firstLine
+  bold = false, italics = false, size, align, spacingAfter = 120, style, line, firstLine, upright = ''
 } = {}) {
   return new d.Paragraph({
     alignment: align,
     spacing: line ? { after: spacingAfter, line, lineRule: d.LineRuleType.AUTO } : { after: spacingAfter },
     indent: firstLine ? { firstLine } : undefined,
     style,
-    children: [new d.TextRun({ text, bold, italics, size })]
+    children: [
+      new d.TextRun({ text, bold, italics, size }),
+      ...(upright ? [new d.TextRun({ text: upright, bold, size })] : [])
+    ]
   });
 }
 
@@ -311,7 +316,10 @@ function chartWidths(count, isFullWidth) {
  */
 async function blockChildren(d, block, renderChart, strings, progress) {
   const children = [];
-  children.push(para(d, block.caption, { italics: true, size: 18, spacingAfter: 40, line: LINE_SPACING }));
+  children.push(para(d, block.caption, {
+    italics: true, size: 18, spacingAfter: 40, line: LINE_SPACING,
+    upright: block.kindCaption ? report.CAPTION_SEPARATOR + block.kindCaption : ''
+  }));
   // The body of the report: justified, and the indent is what separates one paragraph from the
   // next. Everything else here is a label and stays flush left.
   if (block.paragraph) {
@@ -353,7 +361,7 @@ async function blockChildren(d, block, renderChart, strings, progress) {
     }
     children.push(...layoutImages(d, images, widths, isFullWidth));
     if (block.footer && block.footer.trim()) {
-      children.push(para(d, block.footer.trim(), { italics: true, size: 18 }));
+      children.push(para(d, block.footer.trim(), { size: 18 }));
     }
     return children;
   }
@@ -364,8 +372,8 @@ async function blockChildren(d, block, renderChart, strings, progress) {
   children.push(buildTable(d, tableModel));
   if (tableModel.footer) {
     // The footer's plain text: Word would print `<i>` as three characters, and the model already
-    // carries the sentence without it.
-    children.push(para(d, tableModel.footer.text, { italics: true, size: 18, spacingAfter: 240 }));
+    // carries the sentence without it. Upright, as on the page: a legend can run to several lines.
+    children.push(para(d, tableModel.footer.text, { size: 18, spacingAfter: 240 }));
   }
   return children;
 }

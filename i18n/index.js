@@ -124,6 +124,8 @@ const MESSAGES = {
     },
     "report": {
       "elementCaption": "Elemento {n}",
+      "tableCaption": "Tabela {n}",
+      "chartCaption": "Gráfico {n}",
       "pending": "Análise pendente",
       "empty": "Este relatório ainda não tem elementos."
     },
@@ -345,6 +347,8 @@ const MESSAGES = {
     },
     "report": {
       "elementCaption": "Element {n}",
+      "tableCaption": "Table {n}",
+      "chartCaption": "Chart {n}",
       "pending": "Analysis pending",
       "empty": "This report has no elements yet."
     },
@@ -566,6 +570,8 @@ const MESSAGES = {
     },
     "report": {
       "elementCaption": "Elemento {n}",
+      "tableCaption": "Tabla {n}",
+      "chartCaption": "Gráfico {n}",
       "pending": "Análisis pendiente",
       "empty": "Este informe todavía no tiene elementos."
     },

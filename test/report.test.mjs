@@ -288,9 +288,9 @@ test("with nothing to infer a language from, the report falls back to en_us", ()
 });
 
 test("an explicit lang overrides the one stored in the result", () => {
-  const html = exportFileAsHTML(FILE, [tableElement({ result_json: analyse("table", "pt_br") })], { lang: "es_es" });
-  assert.deepEqual(captions(html), ["Elemento 1"]);
-  assert.ok(html.includes(translate("report.elementCaption", "es_es", { n: 1 })));
+  const html = exportFileAsHTML(FILE, [tableElement({ result_json: analyse("table", "pt_br") })], { lang: "es_es", wrap: true });
+  assert.ok(html.includes('lang="es-es"'), "the document, its pending and its empty texts");
+  assert.ok(html.includes("Tabela 1"), "but the caption speaks the language of the table it names");
 });
 
 // ---------------------------------------------------------------------------
@@ -710,4 +710,26 @@ test("the printed table centres its values and keeps its labels, warnings and fo
   const footer = doc.match(/<tfoot>[\s\S]*?<\/tfoot>/)[0];
   assert.equal((footer.match(/<td/g) || []).length, 1);
   assert.match(footer, /<td colspan="\d+" style="text-align:left;">/);
+});
+
+test("tables and charts are numbered apart, beside the element's own number", () => {
+  const model = report.buildFileReportModel(FILE, [
+    tableElement({ position: 1 }),
+    tableElement({ position: 2, type: "Graph", result_json: analyse("chart") }),
+    tableElement({ position: 3, type: "Graph", result_json: "" }),
+    tableElement({ position: 4, result_json: analyse("table", "en_us") }),
+    tableElement({ position: 5, type: "Graph", result_json: analyse("chart", "es_es") }),
+    tableElement({ position: 6, type: "", result_json: "" })
+  ], { lang: "pt_br" });
+  assert.deepEqual(model.blocks.map((b) => [b.caption, b.kindCaption]), [
+    ["Elemento 1", "Tabela 1"],
+    ["Elemento 2", "Gráfico 1"],
+    ["Elemento 3", "Gráfico 2"],  // pending: placed by its declared type, so running it renumbers nothing
+    ["Element 4", "Table 2"],     // each caption in its Element's language, one count for the File
+    ["Elemento 5", "Gráfico 3"],
+    ["Elemento 6", ""]            // pending and undeclared: no guess
+  ]);
+  const html = exportFileAsHTML(FILE, [tableElement()], { wrap: true });
+  assert.ok(html.includes('Elemento 1<span class="statz-report-kind-caption"> · Tabela 1</span>'), html);
+  assert.match(html, /\.statz-report-kind-caption \{ font-style: normal; \}/);
 });

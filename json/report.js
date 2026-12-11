@@ -105,6 +105,19 @@ function isChartResult(element, result) {
 }
 
 /**
+ * Which of the two numberings an Element belongs to. An Element still pending is placed by its
+ * declared type, so running its analysis does not renumber the ones after it.
+ * @param {any} element
+ * @param {'table'|'chart'|'pending'} kind
+ * @returns {'table'|'chart'|null}
+ */
+function numberedKind(element, kind) {
+  if (kind !== 'pending') return kind;
+  if (!String(element?.type ?? '').trim()) return null;
+  return isChartResult(element, null) ? 'chart' : 'table';
+}
+
+/**
  * The visual for one element: a table, a chart grid, or the pending placeholder. The footer is not
  * emitted here — `exportCombinedAsHTML` puts it in the table's `<tfoot>` and
  * `exportCombinedAsChartHTML` after the grid, both already merging the automatic test legend with
@@ -126,7 +139,9 @@ function elementVisual(block, lang) {
 
 /**
  * @typedef {Object} ReportBlockModel
- * @property {string} caption   "Elemento 3", already localized and numbered by printed position.
+ * @property {string} caption   "Elemento 3", numbered by printed position, in the Element's language.
+ * @property {string} kindCaption "Tabela 2" or "Gráfico 1": tables and charts numbered apart, as an
+ *   academic report numbers them. Empty when nothing says which of the two the Element is.
  * @property {string} paragraph Trimmed; empty when the Element has none.
  * @property {string} title     Composed with the File's suffix; empty when the Element is untitled.
  * @property {'table'|'chart'|'pending'} kind
@@ -152,13 +167,21 @@ function elementVisual(block, lang) {
 ns.buildFileReportModel = function (file, elements, options = {}) {
   const entries = normalizeElements(elements);
   const lang = resolveLang(entries, options);
+  const counts = { table: 0, chart: 0 };
   const blocks = entries.map((entry, i) => {
     const element = entry.element;
     const kind = !entry.result
       ? /** @type {'pending'} */ ('pending')
       : (isChartResult(element, entry.result) ? /** @type {'chart'} */ ('chart') : /** @type {'table'} */ ('table'));
+    // The captions speak the language of the table or chart they name, which a File may mix. The
+    // report's own language covers an Element that has not run.
+    const captionLang = entry.result?.lang ? normalizeLanguage(entry.result.lang) : lang;
+    const numbered = numberedKind(element, kind);
     return {
-      caption: translate('report.elementCaption', lang, { n: i + 1 }),
+      caption: translate('report.elementCaption', captionLang, { n: i + 1 }),
+      kindCaption: numbered
+        ? translate(`report.${numbered}Caption`, captionLang, { n: ++counts[numbered] })
+        : '',
       paragraph: String(element?.paragraph ?? '').trim(),
       title: ns.composeElementTitle(element, file),
       kind,
@@ -170,6 +193,10 @@ ns.buildFileReportModel = function (file, elements, options = {}) {
   });
   return { lang, name: String(file?.name ?? '').trim(), blocks };
 };
+
+/** Between "Elemento 3" and "Tabela 2". Published for the DOCX writer. */
+const CAPTION_SEPARATOR = ' · ';
+ns.CAPTION_SEPARATOR = CAPTION_SEPARATOR;
 
 /**
  * One printed block. The order — caption, paragraph, title, visual — follows the convention of an
@@ -183,7 +210,10 @@ ns.buildFileReportModel = function (file, elements, options = {}) {
  */
 function elementBlock(block, lang) {
   const parts = [];
-  parts.push(`<p class="statz-report-caption">${escapeHtml(block.caption)}</p>`);
+  const kindCaption = block.kindCaption
+    ? `<span class="statz-report-kind-caption">${CAPTION_SEPARATOR}${escapeHtml(block.kindCaption)}</span>`
+    : '';
+  parts.push(`<p class="statz-report-caption">${escapeHtml(block.caption)}${kindCaption}</p>`);
   if (block.paragraph) parts.push(`<p class="statz-report-paragraph">${escapeHtml(block.paragraph)}</p>`);
   if (block.title) parts.push(`<h2 class="statz-report-title">${escapeHtml(block.title)}</h2>`);
   parts.push(`<div class="statz-report-visual">${elementVisual(block, lang)}</div>`);
@@ -337,6 +367,8 @@ const DOCUMENT_STYLES = `
   .statz-report-visual thead { display: table-header-group; }
   .statz-report-visual tr { break-inside: avoid; page-break-inside: avoid; }
   .statz-report-caption { font-size: 11px; font-style: italic; color: rgba(48,50,61,.65); margin: 0 0 4px; line-height: ${ns.REPORT_TEXT_STYLE.lineHeight}; }
+  /* Upright beside the italic "Elemento 3": two numberings, told apart at a glance. */
+  .statz-report-kind-caption { font-style: normal; }
   .statz-report-paragraph { font-size: 13px; line-height: ${ns.REPORT_TEXT_STYLE.lineHeight}; margin: 0 0 10px; text-align: justify; text-indent: ${ns.REPORT_TEXT_STYLE.firstLineIndentPx}px; }
   .statz-report-title { font-size: 15px; font-weight: bold; margin: 0 0 8px; line-height: ${ns.REPORT_TEXT_STYLE.lineHeight}; }
   .statz-report-visual table { border-collapse: collapse; width: 100%; font-size: ${ns.REPORT_TABLE_STYLE.fontSizePx}px; }
