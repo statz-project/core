@@ -3784,3 +3784,208 @@ test("palettes give every series its own colour, and the default theme stops pro
   assert.equal(Statz.getDefaultAnalysisOptions({ chart_theme: 'ocean' }).chart_theme, 'ocean');
   assert.deepEqual(likertColours('gray'), likertColours('default'));
 });
+
+// ---------------------------------------------------------------------------
+// Lazy drawing (2026-12-12): startAutoRender draws only the charts near the screen.
+// ---------------------------------------------------------------------------
+
+/** A placeholder with a position on the page (top, in px from the window's top). */
+function lazyDiv(top) {
+  return {
+    nodeType: 1, isConnected: true, dataset: {},
+    classList: { contains: (c) => c === 'statz-chart' },
+    getAttribute: () => JSON.stringify({ data: [{}], layout: {} }),
+    getBoundingClientRect: () => ({ top, bottom: top + 400 })
+  };
+}
+
+/** Fake browser: a document holding `divs`, an IntersectionObserver the test drives by hand. */
+function lazyEnv(divs, { withIO = true, drawMs = 0 } = {}) {
+  const drawn = [];
+  const io = { observed: new Set(), callback: null, options: null };
+  const mo = { callback: null };
+  globalThis.document = /** @type {any} */ ({
+    body: {}, addEventListener: () => {},
+    querySelectorAll: () => divs
+  });
+  const win = {
+    innerHeight: 800,
+    MutationObserver: class { constructor(cb) { mo.callback = cb; } observe() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    Plotly: {
+      newPlot: (div) => {
+        const t0 = Date.now();
+        while (Date.now() - t0 < drawMs) { /* a slow chart */ }
+        drawn.push(div);
+        return Promise.resolve();
+      },
+      Plots: { resize: () => {} }
+    }
+  };
+  if (withIO) {
+    win.IntersectionObserver = class {
+      constructor(cb, options) { io.callback = cb; io.options = options; }
+      observe(d) { io.observed.add(d); }
+      unobserve(d) { io.observed.delete(d); }
+    };
+  }
+  globalThis.window = /** @type {any} */ (win);
+  /** The browser reports these divs as near the screen. */
+  const enter = (...ds) => io.callback(ds.map((target) => ({ target, isIntersecting: true })));
+  return { drawn, io, mo, enter };
+}
+
+async function withLazyEnv(divs, opts, body) {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  loader._resetAutoRenderForTests();
+  try {
+    await body(lazyEnv(divs, opts));
+  } finally {
+    if (prevDoc) globalThis.document = prevDoc; else delete globalThis.document;
+    if (prevWin) globalThis.window = prevWin; else delete globalThis.window;
+    loader._resetAutoRenderForTests();
+  }
+}
+
+const lazyTurns = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+
+test("lazy drawing: on mount nothing is drawn; every placeholder is watched", async () => {
+  const divs = [lazyDiv(0), lazyDiv(5000), lazyDiv(9000)];
+  await withLazyEnv(divs, {}, async ({ drawn, io }) => {
+    loader.startAutoRender();
+    await lazyTurns();
+    assert.equal(drawn.length, 0, "no chart drawn before the browser says it is near");
+    assert.equal(io.observed.size, 3);
+    assert.equal(io.options.rootMargin, "100% 0px 100% 0px", "one screen above and below");
+    assert.equal(io.options.scrollMargin, "100% 0px 100% 0px", "scrolling groups too");
+  });
+});
+
+test("lazy drawing: only the charts near the screen are drawn, once", async () => {
+  const divs = [lazyDiv(0), lazyDiv(500), lazyDiv(9000)];
+  await withLazyEnv(divs, {}, async ({ drawn, io, enter }) => {
+    loader.startAutoRender();
+    enter(divs[0], divs[1]);
+    await lazyTurns();
+    assert.deepEqual(drawn, [divs[0], divs[1]]);
+    assert.equal(io.observed.has(divs[0]), false, "a queued chart stops being watched");
+    assert.equal(io.observed.has(divs[2]), true, "the far one waits");
+    assert.equal(divs[0].dataset.rendered, "1");
+    enter(divs[0]);
+    await lazyTurns();
+    assert.equal(drawn.length, 2, "a drawn chart is not drawn again");
+  });
+});
+
+test("lazy drawing: the chart scrolled to is drawn when it arrives", async () => {
+  const divs = [lazyDiv(0), lazyDiv(9000)];
+  await withLazyEnv(divs, {}, async ({ drawn, enter }) => {
+    loader.startAutoRender();
+    enter(divs[0]);
+    await lazyTurns();
+    enter(divs[1]);
+    await lazyTurns();
+    assert.deepEqual(drawn, [divs[0], divs[1]]);
+  });
+});
+
+test("lazy drawing: slow charts are drawn one per turn, those on screen first", async () => {
+  const below = lazyDiv(1200);   // in the margin, under the window
+  const onScreen = lazyDiv(100);
+  const above = lazyDiv(-900);   // in the margin, over the window
+  const divs = [below, above, onScreen];
+  await withLazyEnv(divs, { drawMs: 30 }, async ({ drawn, enter }) => {
+    loader.startAutoRender();
+    enter(below, above, onScreen);
+    await lazyTurns(5);
+    assert.ok(drawn.length < 3, "the page gets the thread back between slow charts");
+    await lazyTurns(300);
+    assert.equal(drawn.length, 3);
+    assert.equal(drawn[0], onScreen, "the visible chart comes first");
+  });
+});
+
+test("lazy drawing: a placeholder removed before its turn is skipped and unwatched", async () => {
+  const kept = lazyDiv(0);
+  const gone = lazyDiv(100);
+  await withLazyEnv([kept, gone], {}, async ({ drawn, io, mo, enter }) => {
+    loader.startAutoRender();
+    enter(kept, gone);
+    gone.isConnected = false;
+    await lazyTurns();
+    assert.deepEqual(drawn, [kept]);
+
+    const far = lazyDiv(9000);
+    loader._resetAutoRenderForTests();
+    await withLazyEnv([far], {}, async (env) => {
+      loader.startAutoRender();
+      assert.equal(env.io.observed.has(far), true);
+      env.mo.callback([{ removedNodes: [far], addedNodes: [] }]);
+      assert.equal(env.io.observed.has(far), false, "a removed chart stops being watched");
+    });
+  });
+});
+
+test("lazy drawing: a new placeholder is watched once, however many sweeps see it", async () => {
+  const first = lazyDiv(0);
+  const divs = [first];
+  await withLazyEnv(divs, {}, async ({ io, mo }) => {
+    let observeCalls = 0;
+    const observe = io.observed.add.bind(io.observed);
+    loader.startAutoRender();
+    const added = lazyDiv(300);
+    divs.push(added);
+    io.observed.add = (d) => { observeCalls += 1; return observe(d); };
+    mo.callback([{ removedNodes: [], addedNodes: [added] }]);
+    mo.callback([{ removedNodes: [], addedNodes: [added] }]);
+    assert.equal(observeCalls, 1, "only the new chart, and only once");
+    assert.equal(io.observed.has(added), true);
+  });
+});
+
+test("lazy drawing: without IntersectionObserver everything is drawn at once, as before", async () => {
+  const divs = [lazyDiv(0), lazyDiv(9000)];
+  await withLazyEnv(divs, { withIO: false }, async ({ drawn }) => {
+    loader.startAutoRender();
+    assert.equal(drawn.length, 2);
+  });
+});
+
+test("lazy drawing: renderCharts still draws everything at once", async () => {
+  const divs = [lazyDiv(0), lazyDiv(9000)];
+  await withLazyEnv(divs, {}, async ({ drawn }) => {
+    const summary = loader.renderCharts();
+    assert.deepEqual(summary, { rendered: 2, skipped: 0, failed: 0 });
+    assert.equal(drawn.length, 2);
+  });
+});
+
+test("lazy drawing: a waiting chart shows its reserved space; the report's images do not", () => {
+  const html = exporters.exportCombinedAsChartHTML({ analysis: [] });
+  assert.match(html, /\.statz-chart\{height:400px;width:100%;\}/, "the height is fixed before drawing");
+  assert.match(html, /\.statz-chart:not\(\[data-rendered\]\):not\(\.statz-chart--static\)\{background:#f5f6fa;/);
+});
+
+test("lazy drawing: a chart in a scrolling group is watched from that group", async () => {
+  const style = new Map();
+  const page = { scrollHeight: 900, clientHeight: 900 };
+  const scroller = { parentElement: page, scrollHeight: 70000, clientHeight: 800 };
+  const result = { parentElement: scroller, scrollHeight: 400, clientHeight: 400 };   // overflow set, never scrolls
+  style.set(page, "visible").set(scroller, "auto").set(result, "scroll");
+  const doc = { body: page, documentElement: {} };
+  const inGroup = { ...lazyDiv(0), parentElement: result, ownerDocument: doc };
+  const loose = { ...lazyDiv(0), parentElement: page, ownerDocument: doc };
+  await withLazyEnv([inGroup, loose], {}, async () => {
+    const roots = [];
+    const IO = globalThis.window.IntersectionObserver;
+    globalThis.window.IntersectionObserver = class extends IO {
+      constructor(cb, options) { super(cb, options); roots.push(options.root); }
+    };
+    globalThis.window.getComputedStyle = (el) => ({ overflowY: style.get(el) || "visible" });
+    loader.startAutoRender();
+    assert.equal(roots.length, 2, "one observer for the group, one for the window");
+    assert.equal(roots[0], scroller, "the group that scrolls, not the result that only clips");
+    assert.equal(roots[1], null, "a chart outside any scrolling group uses the window");
+  });
+});

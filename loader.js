@@ -176,32 +176,186 @@ export function renderCharts(rootEl) {
   const root = rootEl || document;
   const cells = root.querySelectorAll('.statz-chart');
   cells.forEach((/** @type {any} */ div) => {
-    if (div.dataset && div.dataset.rendered === '1') { summary.skipped += 1; return; }
-    try {
-      const specRaw = div.getAttribute('data-spec');
-      if (!specRaw) { summary.failed += 1; return; }
-      const spec = JSON.parse(specRaw);
-      // Spec-carried config wins over defaults (per-chart `staticPlot`, etc, injected by
-      // driver.runAnalysis from Analysis_options like `chart_interactive`).
-      const plotConfig = { responsive: true, displayModeBar: false, ...(spec.config || {}) };
-      Plotly.newPlot(div, spec.data, spec.layout, plotConfig);
-      if (div.dataset) div.dataset.rendered = '1';
-      summary.rendered += 1;
-      // Container-resize observer: Plotly's `responsive:true` only reacts to WINDOW
-      // resize, not container resize. On Bubble's initial page load the placeholder
-      // often has clientWidth=0 at newPlot time (layout hasn't settled), and Plotly
-      // falls back to its default 700×450 dimensions — overflowing the HTML element.
-      // Installing a ResizeObserver snaps the chart to the container whenever the
-      // container's size becomes valid (initial layout, reorder, window resize,
-      // popup open/close, sidebar toggle, etc.). Idempotent per div, self-cleans
-      // once the div is detached.
-      installChartResizeObserver(div, Plotly);
-    } catch (e) {
-      summary.failed += 1;
-      console.error('renderCharts: failed to render chart cell', e);
-    }
+    const outcome = drawChart(div, Plotly);
+    summary[outcome] += 1;
   });
   return summary;
+}
+
+/**
+ * Draw one `.statz-chart` placeholder. Shared by `renderCharts` (everything at once) and the
+ * lazy queue of `startAutoRender` (only what is near the screen).
+ * @private
+ * @param {any} div
+ * @param {any} Plotly
+ * @returns {'rendered'|'skipped'|'failed'}
+ */
+function drawChart(div, Plotly) {
+  if (div.dataset && div.dataset.rendered === '1') return 'skipped';
+  try {
+    const specRaw = div.getAttribute('data-spec');
+    if (!specRaw) return 'failed';
+    const spec = JSON.parse(specRaw);
+    // Spec-carried config wins over defaults (per-chart `staticPlot`, etc, injected by
+    // driver.runAnalysis from Analysis_options like `chart_interactive`).
+    const plotConfig = { responsive: true, displayModeBar: false, ...(spec.config || {}) };
+    Plotly.newPlot(div, spec.data, spec.layout, plotConfig);
+    if (div.dataset) div.dataset.rendered = '1';
+    // Container-resize observer: Plotly's `responsive:true` only reacts to WINDOW
+    // resize, not container resize. On Bubble's initial page load the placeholder
+    // often has clientWidth=0 at newPlot time (layout hasn't settled), and Plotly
+    // falls back to its default 700×450 dimensions — overflowing the HTML element.
+    // Installing a ResizeObserver snaps the chart to the container whenever the
+    // container's size becomes valid (initial layout, reorder, window resize,
+    // popup open/close, sidebar toggle, etc.). Idempotent per div, self-cleans
+    // once the div is detached.
+    installChartResizeObserver(div, Plotly);
+    return 'rendered';
+  } catch (e) {
+    console.error('renderCharts: failed to render chart cell', e);
+    return 'failed';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy drawing. A File with 50 chart Elements held 326 charts, and Plotly took 23–39 ms each:
+// drawing them all on mount froze the page for 7 s, and again for 10 s when a Database change
+// re-ran 40 Elements (Firefox, 2026-12-12). Only the charts near the screen are drawn now; the
+// rest wait until the user scrolls to them. Their space is already taken, since `.statz-chart`
+// has a fixed height, so the page does not grow while drawing.
+// ---------------------------------------------------------------------------
+
+// How far beyond the visible area a chart starts drawing: one screen above and below. A margin
+// widens only the observer's own root, so a chart inside a group that scrolls on its own is
+// watched by an observer rooted at that group (one per group); the others by the window's.
+// `scrollMargin` is passed too, for browsers that apply it to scrolling groups in between.
+const LAZY_MARGIN = '100% 0px 100% 0px';
+// Drawing time per turn before the page gets to answer again. One chart takes more than this,
+// so in practice each turn draws one chart.
+const LAZY_SLICE_MS = 24;
+
+// `groups` is weak, so a scrolling group Bubble removes takes its observer with it.
+/** @typedef {{ IO: any, windowObserver: any, groups: WeakMap<any, any>, queue: any[], scheduled: boolean }} LazyState */
+
+/** @type {LazyState | null} */
+let _lazy = null;
+
+/**
+ * The lazy queue, created on first use. Null without IntersectionObserver, and the caller then
+ * draws at once, as before.
+ * @private
+ * @param {any} win
+ * @returns {LazyState | null}
+ */
+function lazyQueue(win) {
+  if (_lazy) return _lazy;
+  const IO = win && win.IntersectionObserver;
+  if (typeof IO !== 'function') return null;
+  _lazy = { IO, windowObserver: null, groups: new WeakMap(), queue: [], scheduled: false };
+  return _lazy;
+}
+
+/**
+ * The observer for charts under `root` (null: the window), created on first use.
+ * @private
+ * @param {LazyState} state
+ * @param {any} root
+ * @param {any} win
+ */
+function observerFor(state, root, win) {
+  let io = root ? state.groups.get(root) : state.windowObserver;
+  if (io) return io;
+  io = new state.IO((/** @type {any[]} */ entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      io.unobserve(entry.target);
+      state.queue.push(entry.target);
+    }
+    scheduleDrain(state, win);
+  }, { root, rootMargin: LAZY_MARGIN, scrollMargin: LAZY_MARGIN });
+  if (root) state.groups.set(root, io); else state.windowObserver = io;
+  return io;
+}
+
+/**
+ * The nearest ancestor that scrolls vertically on its own, or null for the window. A group with
+ * `overflow: auto` whose content fits does not count: Bubble sets overflow on groups that never
+ * scroll, such as an Element's result.
+ * @private
+ * @param {any} div
+ * @param {any} win
+ */
+function scrollRoot(div, win) {
+  if (typeof win.getComputedStyle !== 'function') return null;
+  const doc = div.ownerDocument;
+  let el = div.parentElement;
+  while (el && doc && el !== doc.body && el !== doc.documentElement) {
+    const overflowY = win.getComputedStyle(el).overflowY;
+    if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) return el;
+    el = el.parentElement;
+  }
+  return null;
+}
+
+/**
+ * @private
+ * @param {LazyState} state
+ * @param {any} win
+ */
+function scheduleDrain(state, win) {
+  if (state.scheduled || state.queue.length === 0) return;
+  state.scheduled = true;
+  const run = () => drainQueue(state, win);
+  // After a frame, so what was drawn is painted before the next chart starts.
+  if (typeof win.requestAnimationFrame === 'function') win.requestAnimationFrame(() => setTimeout(run, 0));
+  else setTimeout(run, 0);
+}
+
+/**
+ * Draw queued charts for one turn, those on screen first, then hand the page back.
+ * @private
+ * @param {LazyState} state
+ * @param {any} win
+ */
+function drainQueue(state, win) {
+  state.scheduled = false;
+  const Plotly = win && win.Plotly;
+  if (!Plotly || typeof Plotly.newPlot !== 'function') return;
+  state.queue = state.queue.filter((div) => div.isConnected && !(div.dataset && div.dataset.rendered === '1'));
+  const height = Number(win.innerHeight) || 0;
+  /** @param {any} div */
+  const distance = (div) => {
+    const r = typeof div.getBoundingClientRect === 'function' ? div.getBoundingClientRect() : null;
+    if (!r) return 0;
+    if (r.bottom > 0 && r.top < height) return 0;
+    return r.top >= height ? r.top - height : -r.bottom;
+  };
+  state.queue.sort((a, b) => distance(a) - distance(b));
+  const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const t0 = now();
+  while (state.queue.length > 0) {
+    drawChart(state.queue.shift(), Plotly);
+    if (now() - t0 >= LAZY_SLICE_MS) break;
+  }
+  scheduleDrain(state, win);
+}
+
+/**
+ * Hand every undrawn placeholder under `root` to the lazy queue, or draw them at once when the
+ * browser has no IntersectionObserver.
+ * @private
+ * @param {any} root
+ */
+function queueCharts(root) {
+  const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
+  const state = lazyQueue(win);
+  if (!state) { renderCharts(root); return; }
+  root.querySelectorAll('.statz-chart').forEach((/** @type {any} */ div) => {
+    if (div._statzObserver || (div.dataset && div.dataset.rendered === '1')) return;
+    const io = observerFor(state, scrollRoot(div, win), win);
+    div._statzObserver = io;
+    io.observe(div);
+  });
 }
 
 /**
@@ -245,8 +399,8 @@ function installChartResizeObserver(div, Plotly) {
 let _autoRenderInstalled = false;
 
 /**
- * Install a `MutationObserver` that automatically renders any `.statz-chart` placeholder
- * as soon as it appears in the DOM. Idempotent — subsequent calls after the first are
+ * Install a `MutationObserver` that hands every `.statz-chart` placeholder reaching the DOM to
+ * the lazy queue, which draws it once it comes within a screen of the visible area. Idempotent — subsequent calls after the first are
  * no-ops. Safe to invoke in Node (early-returns without `document`).
  *
  * **Why this exists.** The self-rendering inline `<script>` embedded by
@@ -265,7 +419,7 @@ export function startAutoRender() {
   if (_autoRenderInstalled) return { installed: false };
   _autoRenderInstalled = true;
   // Initial sweep for anything already mounted.
-  try { renderCharts(); } catch (_e) { /* ignore */ }
+  try { queueCharts(document); } catch (_e) { /* ignore */ }
   const win = /** @type {any} */ (typeof window !== 'undefined' ? window : null);
   const MO = win && win.MutationObserver;
   if (typeof MO !== 'function') return { installed: true };
@@ -283,6 +437,9 @@ export function startAutoRender() {
           ? [el]
           : (typeof el.querySelectorAll === 'function' ? Array.from(el.querySelectorAll('.statz-chart')) : []);
         removed.forEach((/** @type {any} */ d) => {
+          if (d._statzObserver) {
+            try { d._statzObserver.unobserve(d); } catch (_e) { /* ignore */ }
+          }
           if (d._statzResizeObserver) {
             try { d._statzResizeObserver.disconnect(); } catch (_e) { /* ignore */ }
             delete d._statzResizeObserver;
@@ -302,9 +459,9 @@ export function startAutoRender() {
       }
     }
     if (needsSweep) {
-      // Sweep the whole document. renderCharts is idempotent (skips cells already
-      // marked data-rendered="1"), so re-fires are cheap.
-      try { renderCharts(); } catch (_e) { /* ignore */ }
+      // Sweep the whole document. Charts already drawn or already queued are skipped,
+      // so re-fires are cheap.
+      try { queueCharts(document); } catch (_e) { /* ignore */ }
     }
   });
   if (document.body) {
@@ -321,6 +478,7 @@ export function startAutoRender() {
 /** Test-only reset. Not part of the public API. */
 export function _resetAutoRenderForTests() {
   _autoRenderInstalled = false;
+  _lazy = null;
 }
 
 /**

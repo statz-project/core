@@ -655,6 +655,9 @@ ns.exportCombinedAsChartHTML = function (resultObj, title, wrap = false, footerF
    category labels that get cropped at 320. 400px is a good balance — labels fit, no
    wasted vertical space. */
 .statz-chart{height:${ns.CHART_CELL_HEIGHT_PX}px;width:100%;}
+/* A chart waiting to be drawn (the loader draws only those near the screen) shows its space as a
+   light box. The report's static images are not waiting, so they keep no background. */
+.statz-chart:not([data-rendered]):not(.statz-chart--static){background:#f5f6fa;border-radius:4px;}
 .statz-warning{background:#fff8e1;color:#856404;padding:10px 14px;border-radius:4px;font-size:13px;}
 .statz-chart-footer{margin-top:12px;font-size:12px;color:#666;text-align:left;}
 </style>`;
