@@ -230,7 +230,7 @@ ns.exportPosthocComparisonsAsHTML = function (analysis, titleOrOptions) {
 /**
  * Combine per-predictor results into a single printable table representation.
  * @param {{ analysis: Array<{ predictor: string, response?: string|null, predictor_type?: string, response_type?: string|null, table?: { columns: string[], rows: Array<Record<string, string>>, p_value?: number|null, test_used?: string|null, test_symbol?: string, posthoc?: Array<{ groupA: string, groupB: string, pValue: number, significant: boolean }>, percent_by?: string, summary?: Record<string, any>, lang?: string, resid_symbol_greater_used?: boolean, resid_symbol_lower_used?: boolean } }>, lang?: string }} resultObj
- * @returns {{ columns: string[], rows: Array<Record<string, string>>, test_legend: Array<{ method: string, symbol: string }>, posthoc_legend: string[], resid_symbol_greater_used: boolean, resid_symbol_lower_used: boolean, lang: string, percent_by?: string, percent_total_full?: boolean }}
+ * @returns {{ columns: string[], rows: Array<Record<string, string>>, test_legend: Array<{ method: string, symbol: string }>, posthoc_legend: string[], resid_symbol_greater_used: boolean, resid_symbol_lower_used: boolean, lang: string, percent_by?: string, percent_total_full?: boolean, percent_total_valid?: boolean }}
  */
 ns.combineAnalysisAsSingleTable = function (resultObj) {
   const resultArray = resultObj.analysis;
@@ -365,6 +365,8 @@ ns.combineAnalysisAsSingleTable = function (resultObj) {
   if (percentByFlags.length > 0 && percentByFlags.every(v => v === percentByFlags[0])) combined.percent_by = percentByFlags[0];
   const fullTotalFlags = resultArray.filter(r => ['q', 'l'].includes(r.predictor_type)).map(r => r.table?.summary?.total_is_full);
   if (fullTotalFlags.length > 0 && fullTotalFlags.every(v => v === true)) combined.percent_total_full = true;
+  // "Include missing" off: the percentages are of the valid records, and the footer says so.
+  if (fullTotalFlags.length > 0 && fullTotalFlags.every(v => v === false)) combined.percent_total_valid = true;
   return combined;
 };
 
@@ -462,6 +464,7 @@ ns.buildCombinedTableModel = function (combined, footerFree = '') {
   else if (combined.percent_by === 'row') legendSegments.push(translate('table.legends.percentByRow', lang));
   else if (combined.percent_by === 'total') legendSegments.push(translate('table.legends.percentByTotal', lang));
   if (combined.percent_total_full) legendSegments.push(translate('table.legends.percentTotalFull', lang));
+  if (combined.percent_total_valid) legendSegments.push(translate('table.legends.percentTotalValid', lang));
 
   let footerText = '';
   // No "Legend:" prefix — the footer's position under the table and the content itself already
@@ -697,7 +700,7 @@ ns.exportCombinedAsChartHTML = function (resultObj, title, wrap = false, footerF
 
 /**
  * Render combined table as Markdown (with legend).
- * @param {{ columns: string[], rows: Array<Record<string, string>>, test_legend?: Array<{ method: string, symbol: string }>, posthoc_legend?: string[], resid_symbol_greater_used?: boolean, resid_symbol_lower_used?: boolean, lang?: string, percent_by?: string, percent_total_full?: boolean }} combined
+ * @param {{ columns: string[], rows: Array<Record<string, string>>, test_legend?: Array<{ method: string, symbol: string }>, posthoc_legend?: string[], resid_symbol_greater_used?: boolean, resid_symbol_lower_used?: boolean, lang?: string, percent_by?: string, percent_total_full?: boolean, percent_total_valid?: boolean }} combined
  * @param {string=} title
  * @returns {string}
  */
@@ -719,6 +722,7 @@ ns.exportCombinedAsMarkdown = function (combined, title) {
   else if (combined.percent_by === 'row') legendLines.push(`- ${translate('table.legends.percentByRow', lang)}`);
   else if (combined.percent_by === 'total') legendLines.push(`- ${translate('table.legends.percentByTotal', lang)}`);
   if (combined.percent_total_full) legendLines.push(`- ${translate('table.legends.percentTotalFull', lang)}`);
+  if (combined.percent_total_valid) legendLines.push(`- ${translate('table.legends.percentTotalValid', lang)}`);
   if (legendLines.length > 0) {
     // Blank line instead of a "Legend:" heading — the bullets speak for themselves.
     md.push('');

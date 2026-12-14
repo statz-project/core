@@ -40,7 +40,8 @@ const MESSAGES = {
         "percentByColumn": "Os percentuais referem-se ao total de cada coluna",
         "percentByRow": "Os percentuais referem-se ao total de cada linha",
         "percentByTotal": "Os percentuais referem-se ao total da tabela",
-        "percentTotalFull": "Os percentuais consideram todos os registros, incluindo ausentes"
+        "percentTotalFull": "Os percentuais consideram todos os registros, incluindo ausentes",
+        "percentTotalValid": "Os percentuais consideram todos os registros válidos"
       },
       "missmap": {
         "missingHeader": "Ausentes",
@@ -87,7 +88,7 @@ const MESSAGES = {
       "adjust_kruskal": { "label": "Ajuste pós-hoc (Kruskal)", "description": "Correção de múltiplas comparações para Dunn." },
       "stat_options_numeric": { "label": "Estatísticas (univariado)", "description": "Quais estatísticas calcular para variáveis numéricas isoladas." },
       "stat_options_by_group": { "label": "Estatísticas (por grupo)", "description": "Quais estatísticas calcular para numéricas agrupadas por uma qualitativa." },
-      "include_missing": { "label": "Incluir ausentes", "description": "Mostrar valores ausentes (NA) como categoria nas tabelas descritivas." },
+      "include_missing": { "label": "Incluir ausentes", "description": "Mostrar valores ausentes (NA) como categoria nas tabelas descritivas. Desligado, os percentuais consideram só os registros válidos." },
       "symbol_style": { "label": "Estilo dos símbolos", "description": "Numérico (¹²³) ou alfabético (ᵃᵇᶜ) para identificar testes na legenda." },
       "percent_by": { "label": "Porcentagem por", "description": "Base dos percentuais em tabelas de contingência: total de cada coluna, de cada linha, ou da tabela inteira.",
         "chartLabel": "Agrupar por", "chartDescription": "Define os grupos do gráfico e a base dos percentuais — é sempre o grupo que soma 100%. “Coluna” agrupa pela variável resposta (que vai ao eixo de categorias) e “Linha” agrupa pela preditora; “Total” usa o total geral e mantém a preditora no eixo." },
@@ -263,7 +264,8 @@ const MESSAGES = {
         "percentByColumn": "Percentages refer to the total of each column",
         "percentByRow": "Percentages refer to the total of each row",
         "percentByTotal": "Percentages refer to the table total",
-        "percentTotalFull": "Percentages consider all records, including missing values"
+        "percentTotalFull": "Percentages consider all records, including missing values",
+        "percentTotalValid": "Percentages consider all valid records"
       },
       "missmap": {
         "missingHeader": "Missing",
@@ -310,7 +312,7 @@ const MESSAGES = {
       "adjust_kruskal": { "label": "Post-hoc adjustment (Kruskal)", "description": "Multiple-comparison correction for Dunn pairwise tests." },
       "stat_options_numeric": { "label": "Statistics (univariate)", "description": "Which statistics to compute for standalone numeric variables." },
       "stat_options_by_group": { "label": "Statistics (by group)", "description": "Which statistics to compute for numeric variables grouped by a qualitative." },
-      "include_missing": { "label": "Include missing", "description": "Show missing values (NA) as a category in descriptive tables." },
+      "include_missing": { "label": "Include missing", "description": "Show missing values (NA) as a category in descriptive tables. Off, the percentages consider the valid records only." },
       "symbol_style": { "label": "Symbol style", "description": "Numeric (¹²³) or alphabetic (ᵃᵇᶜ) for identifying tests in the legend." },
       "percent_by": { "label": "Percent by", "description": "Denominator for percentages in contingency tables: each column total, each row total, or the table total.",
         "chartLabel": "Group by", "chartDescription": "Sets the chart's groups and the percentage denominator at once — the group is always what adds up to 100%. “Column” groups by the response (which moves to the category axis) and “Row” groups by the predictor; “Total” uses the grand total and keeps the predictor on the axis." },
@@ -486,7 +488,8 @@ const MESSAGES = {
         "percentByColumn": "Los porcentajes se refieren al total de cada columna",
         "percentByRow": "Los porcentajes se refieren al total de cada fila",
         "percentByTotal": "Los porcentajes se refieren al total de la tabla",
-        "percentTotalFull": "Los porcentajes consideran todos los registros, incluidos los ausentes"
+        "percentTotalFull": "Los porcentajes consideran todos los registros, incluidos los ausentes",
+        "percentTotalValid": "Los porcentajes consideran todos los registros válidos"
       },
       "missmap": {
         "missingHeader": "Ausentes",
@@ -533,7 +536,7 @@ const MESSAGES = {
       "adjust_kruskal": { "label": "Ajuste post-hoc (Kruskal)", "description": "Corrección de comparaciones múltiples para Dunn." },
       "stat_options_numeric": { "label": "Estadísticas (univariado)", "description": "Qué estadísticas calcular para variables numéricas aisladas." },
       "stat_options_by_group": { "label": "Estadísticas (por grupo)", "description": "Qué estadísticas calcular para numéricas agrupadas por una cualitativa." },
-      "include_missing": { "label": "Incluir ausentes", "description": "Mostrar valores ausentes (NA) como categoría en tablas descriptivas." },
+      "include_missing": { "label": "Incluir ausentes", "description": "Mostrar valores ausentes (NA) como categoría en tablas descriptivas. Desactivado, los porcentajes consideran solo los registros válidos." },
       "symbol_style": { "label": "Estilo de símbolos", "description": "Numérico (¹²³) o alfabético (ᵃᵇᶜ) para identificar pruebas en la leyenda." },
       "percent_by": { "label": "Porcentaje por", "description": "Base de los porcentajes en tablas de contingencia: total de cada columna, de cada fila, o de la tabla entera.",
         "chartLabel": "Agrupar por", "chartDescription": "Define los grupos del gráfico y la base de los porcentajes — el grupo es siempre lo que suma 100%. “Columna” agrupa por la respuesta (que pasa al eje de categorías) y “Fila” agrupa por la predictora; “Total” usa el total general y mantiene la predictora en el eje." },

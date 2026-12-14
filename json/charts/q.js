@@ -45,5 +45,6 @@ export function chart_q(values, options = {}, meta = {}) {
     counts.push(missing);
   }
   if (labels.length === 0) return null;
-  return buildBarSpec({ labels, counts, total, options, meta });
+  // As the table: with the missing bar hidden, the percentages are of the valid records.
+  return buildBarSpec({ labels, counts, total: includeMissing ? total : total - missing, options, meta });
 }

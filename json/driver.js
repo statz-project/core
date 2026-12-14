@@ -440,10 +440,13 @@ ns.summarize_q = function (values, formatFn = null, options = {}, { labels = nul
   const includeMissing = options?.include_missing ?? true;
   const [variableHeader, descriptionHeader] = getTableHeaders(lang);
   values.forEach(val => { if (factors.isMissingValue(val)) { missingCount++; return; } const v = String(val).trim(); freqMap[v] = (freqMap[v] || 0) + 1; });
+  // With the missing row hidden the percentages are of the valid records, so the rows shown add
+  // up to 100% (a subset variant's blanks are not data the reader should see counted).
+  const denominator = includeMissing ? total : total - missingCount;
   const sortedLabels = labels ?? Object.keys(freqMap).sort();
-  const rows = sortedLabels.map(label => { const count = freqMap[label] || 0; const percent = (count / total) * 100; const percentFormatted = formatNumberLocale(percent, 1, lang); const cell = formatFn ? formatFn({ count, percent, total }) : `${count} (${percentFormatted}%)`; return { [variableHeader]: label, [descriptionHeader]: cell }; });
+  const rows = sortedLabels.map(label => { const count = freqMap[label] || 0; const percent = denominator > 0 ? (count / denominator) * 100 : 0; const percentFormatted = formatNumberLocale(percent, 1, lang); const cell = formatFn ? formatFn({ count, percent, total }) : `${count} (${percentFormatted}%)`; return { [variableHeader]: label, [descriptionHeader]: cell }; });
   if (includeMissing && missingCount > 0) { const percent = (missingCount / total) * 100; const percentFormatted = formatNumberLocale(percent, 1, lang); const cell = formatFn ? formatFn({ count: missingCount, percent, total }) : `${missingCount} (${percentFormatted}%)`; rows.push({ [variableHeader]: missingLabel, [descriptionHeader]: cell }); }
-  return { columns: [variableHeader, descriptionHeader], rows, summary: { total, total_is_full: true }, lang };
+  return { columns: [variableHeader, descriptionHeader], rows, summary: { total: denominator, total_is_full: includeMissing }, lang };
 };
 
 /**
@@ -465,9 +468,11 @@ ns.summarize_l = function (values, sep = ';', formatFn = null, options = {}) {
   // isMissingValue with col_type 'l' covers both a blank cell and a separator-only one (';'),
   // which is why there is no second `items.length === 0` check here.
   values.forEach(v => { if (factors.isMissingValue(v, 'l', sep)) { missingCount++; return; } String(v).split(sep).map(s => s.trim()).filter(Boolean).forEach(item => { counts[item] = (counts[item] || 0) + 1; }); });
-  const rows = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([level, count]) => { const percent = (count / total) * 100; const percentFormatted = formatNumberLocale(percent, 1, lang); const cell = formatFn ? formatFn({ count, percent, total }) : `${count} (${percentFormatted}%)`; return { [variableHeader]: level, [descriptionHeader]: cell }; });
+  // As in summarize_q: the missing row hidden, the percentages are of the valid records.
+  const denominator = includeMissing ? total : total - missingCount;
+  const rows = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([level, count]) => { const percent = denominator > 0 ? (count / denominator) * 100 : 0; const percentFormatted = formatNumberLocale(percent, 1, lang); const cell = formatFn ? formatFn({ count, percent, total }) : `${count} (${percentFormatted}%)`; return { [variableHeader]: level, [descriptionHeader]: cell }; });
   if (includeMissing && missingCount > 0) { const percent = (missingCount / total) * 100; const percentFormatted = formatNumberLocale(percent, 1, lang); const cell = formatFn ? formatFn({ count: missingCount, percent, total }) : `${missingCount} (${percentFormatted}%)`; rows.push({ [variableHeader]: missingLabel, [descriptionHeader]: cell }); }
-  return { columns: [variableHeader, descriptionHeader], rows, summary: { total, total_is_full: true }, lang };
+  return { columns: [variableHeader, descriptionHeader], rows, summary: { total: denominator, total_is_full: includeMissing }, lang };
 };
 
 /**

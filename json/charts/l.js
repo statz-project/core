@@ -47,5 +47,6 @@ export function chart_l(values, sep = ';', options = {}, meta = {}) {
   // Checked after the append, not before: a column whose every row is empty still has a missing
   // bar to draw, and returning null there would blank a chart the table renders fine.
   if (labels.length === 0) return null;
-  return buildBarSpec({ labels, counts, total, options, meta });
+  // As the table: with the missing bar hidden, the percentages are of the valid records.
+  return buildBarSpec({ labels, counts, total: includeMissing ? total : total - missing, options, meta });
 }
